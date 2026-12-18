@@ -1,0 +1,33 @@
+--- a/main.go
++++ b/main.go
+@@ -782 +782 @@
+-var coast8 = flag.Int("lab-coast8", -1, "duplex receive window hold near line rate (0 off, 1 on)")
++var coast8 = flag.Int("lab-coast8", -1, "duplex hold threshold (0 off, 1 at 9100, 2 at 9000 Mbit/s)")
+@@ -810 +810,5 @@
+-	if duplex && *coast8 == 1 {
++	if duplex && *coast8 > 0 {
++		threshold := uint64(9100)
++		if *coast8 == 2 {
++			threshold = 9000
++		}
+@@ -812 +816 @@
+-		case total*8 >= 9100*us:
++		case total*8 >= threshold*us:
+@@ -1327 +1331 @@
+-		if (*coast8 != 0 && *coast8 != 1) || *liftKiB != 3200 || *flight8 != 2 || *rebound != 2 ||
++		if (*coast8 < 0 || *coast8 > 2) || *liftKiB != 3200 || *flight8 != 2 || *rebound != 2 ||
+--- a/main_test.go
++++ b/main_test.go
+@@ -37,0 +38,12 @@
++	*coast8 = 2
++	w = liftWindow{initial: 896, current: 2240}
++	check(8999, 2272, 0)
++	check(9000, 2272, 2)
++	check(8500, 2272, 1)
++	check(9000, 2272, 2)
++	check(8999, 2272, 1)
++	check(8999, 2304, 0)
++	check(9099, 2304, 2)
++	check(8499, 2336, 0)
++	w = liftWindow{initial: 1536, current: 2432}
++	check(9100, 2432, 0)

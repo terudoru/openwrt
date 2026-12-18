@@ -1,0 +1,154 @@
+--- a/main.go
++++ b/main.go
+@@ -1214,0 +1215 @@
++	front   frontSchedule
+@@ -1218,0 +1220,64 @@
++}
++
++// The VM varies the first four gaps and the timer used to release WAN dials. The
++// request selection and the existing 30 ms reservation bound are shared.
++var frontGap = flag.Int("lab-front8-us", -1, "first four WAN reservation gaps in microseconds")
++
++var frontTimer = flag.Int("lab-front8-timer", -1, "trace Go (0) or serial nanosleep (1) dispatch")
++
++type frontSchedule struct {
++	last  time.Time
++	count int
++	epoch time.Time
++	trace [16][2]time.Duration
++	fired [16]time.Duration
++	due   []time.Time
++}
++
++func (f *frontSchedule) reserve(s *dialSchedule, now time.Time, short, usual time.Duration) time.Time {
++	if f.last.IsZero() || now.Sub(f.last) >= 30*time.Millisecond {
++		f.count = 0
++		f.epoch = now
++	}
++	f.last = now
++	step := usual
++	if f.count < 4 {
++		step = short
++	}
++	slot := s.reserve(now, step)
++	if f.count < len(f.trace) {
++		f.trace[f.count] = [2]time.Duration{now.Sub(f.epoch), slot.Sub(f.epoch)}
++	}
++	f.count++
++	return slot
++}
++
++// One sleeper per active queue. Never sleep under the queue lock.
++// Recompute the remaining time after signals, without moving later slots.
++func sleepUntil(slot time.Time) {
++	for {
++		left := time.Until(slot)
++		if left <= 0 {
++			return
++		}
++		ts := syscall.NsecToTimespec(left.Nanoseconds())
++		if err := syscall.Nanosleep(&ts, nil); err != nil && err != syscall.EINTR {
++			log.Fatal(err)
++		}
++	}
++}
++
++func (q *pendingDials) runSlots(slot time.Time) {
++	for {
++		sleepUntil(slot)
++		q.dispatch()
++		q.mu.Lock()
++		q.front.due = q.front.due[1:]
++		if len(q.front.due) == 0 {
++			q.front.due = nil
++			q.mu.Unlock()
++			return
++		}
++		slot = q.front.due[0]
++		q.mu.Unlock()
++	}
+@@ -1240,0 +1306,3 @@
++	if *frontTimer >= 0 && q.turn < len(q.front.fired) {
++		q.front.fired[q.turn] = time.Since(q.front.epoch)
++	}
+@@ -1266 +1334,6 @@
+-	slot := starts.reserve(now, gap)
++	var slot time.Time
++	if *frontGap > 0 {
++		slot = q.front.reserve(&starts, now, time.Duration(*frontGap)*time.Microsecond, gap)
++	} else {
++		slot = starts.reserve(now, gap)
++	}
+@@ -1270 +1343,8 @@
+-	time.AfterFunc(time.Until(slot), q.dispatch)
++	if *frontTimer == 1 {
++		q.front.due = append(q.front.due, slot)
++		if len(q.front.due) == 1 {
++			go q.runSlots(slot)
++		}
++	} else {
++		time.AfterFunc(time.Until(slot), q.dispatch)
++	}
+@@ -1517,0 +1598,20 @@
++	if *frontTimer < -1 || *frontTimer > 1 || (*frontTimer >= 0 && *frontGap < 0) {
++		log.Fatal("invalid WAN reservation timer")
++	}
++	if *frontGap != -1 {
++		if (*frontGap != 500 && *frontGap != 750 && *frontGap != 1000) || *pick8 != 2 {
++			log.Fatal("invalid initial WAN dial intervals")
++		}
++		defer func() {
++			queuedDials.mu.Lock()
++			defer queuedDials.mu.Unlock()
++			f := &queuedDials.front
++			for i, pair := range f.trace[:min(f.count, len(f.trace))] {
++				if *frontTimer >= 0 {
++					fmt.Printf("FRONT8 %d %d %d %d %d %d\n", *frontGap, i, pair[0], pair[1], *frontTimer, f.fired[i])
++				} else {
++					fmt.Printf("FRONT8 %d %d %d %d\n", *frontGap, i, pair[0], pair[1])
++				}
++			}
++		}()
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -1113,0 +1114,39 @@
++
++func TestFrontSchedule(t *testing.T) {
++	for _, short := range []time.Duration{500 * time.Microsecond, 750 * time.Microsecond, time.Millisecond} {
++		var f frontSchedule
++		var s dialSchedule
++		start := time.Unix(1, 0)
++		for i := 0; i < 48; i++ {
++			slot := f.reserve(&s, start, short, time.Millisecond)
++			want := time.Duration(min(i, 4))*short + time.Duration(max(0, i-4))*time.Millisecond
++			if slot.Sub(start) != min(want, 30*time.Millisecond) {
++				t.Fatalf("gap %v slot %d: got %v", short, i, slot.Sub(start))
++			}
++			if i < 16 && f.trace[i] != [2]time.Duration{0, want} {
++				t.Fatalf("bad trace at %d", i)
++			}
++		}
++		later := start.Add(50 * time.Millisecond)
++		if !f.reserve(&s, later, short, time.Millisecond).Equal(later) || f.count != 1 {
++			t.Fatal("stale schedule after idle")
++		}
++		if got := f.reserve(&s, later, short, time.Millisecond).Sub(later); got != short {
++			t.Fatalf("second burst gap %v", got)
++		}
++		late := later.Add(7 * time.Millisecond)
++		if !f.reserve(&s, late, short, time.Millisecond).Equal(late) || f.count != 3 {
++			t.Fatal("late arrival should not wait for a past slot")
++		}
++	}
++}
++
++func TestFrontTimer(t *testing.T) {
++	for _, d := range []time.Duration{-1, 0, 500 * time.Microsecond, time.Millisecond} {
++		slot := time.Now().Add(d)
++		sleepUntil(slot)
++		if time.Now().Before(slot) {
++			t.Fatal("early wakeup")
++		}
++	}
++}

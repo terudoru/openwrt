@@ -1,0 +1,47 @@
+--- a/net/ipv4/tcp_bbr.c
++++ b/net/ipv4/tcp_bbr.c
+@@ -441,0 +442,14 @@
++/* Lab only. Keep bbr as the unmodified control on the other leg. */
++static struct tcp_congestion_ops lab_200 __read_mostly, lab_150 __read_mostly;
++
++static int bbr_lab_startup_gain(const struct sock *sk)
++{
++	const struct tcp_congestion_ops *ops = inet_csk(sk)->icsk_ca_ops;
++
++	if (ops == &lab_200)
++		return 2 * BBR_UNIT;
++	if (ops == &lab_150)
++		return 3 * BBR_UNIT / 2;
++	return bbr_param(sk, startup_pacing_gain);
++}
++
+@@ -460 +474 @@
+-					 bbr_param(sk, startup_pacing_gain)));
++					 bbr_lab_startup_gain(sk)));
+@@ -949 +963 @@
+-		bbr->pacing_gain = bbr_param(sk, startup_pacing_gain);
++		bbr->pacing_gain = bbr_lab_startup_gain(sk);
+@@ -2385 +2399,19 @@
+-	return tcp_register_congestion_control(&tcp_bbr_cong_ops);
++
++	/* Copy the operations before the core initializes the list and key. */
++	lab_200 = tcp_bbr_cong_ops;
++	lab_150 = tcp_bbr_cong_ops;
++	strscpy(lab_200.name, "bbr_g200", sizeof(lab_200.name));
++	strscpy(lab_150.name, "bbr_g150", sizeof(lab_150.name));
++	ret = tcp_register_congestion_control(&tcp_bbr_cong_ops);
++	if (ret)
++		return ret;
++	ret = tcp_register_congestion_control(&lab_200);
++	if (ret)
++		goto undo_bbr;
++	ret = tcp_register_congestion_control(&lab_150);
++	if (!ret)
++		return 0;
++	tcp_unregister_congestion_control(&lab_200);
++undo_bbr:
++	tcp_unregister_congestion_control(&tcp_bbr_cong_ops);
++	return ret;
+@@ -2389,0 +2422,2 @@
++	tcp_unregister_congestion_control(&lab_150);
++	tcp_unregister_congestion_control(&lab_200);

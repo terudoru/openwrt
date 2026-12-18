@@ -1,0 +1,115 @@
+--- a/main.go
++++ b/main.go
+@@ -715,0 +716 @@
++	w.slow = false
+@@ -744,0 +746,4 @@
++// VM only. A full sample with no received bytes on a download is
++// observable locally even when there is no sender-side instrumentation.
++var idleStep = flag.Int("lab-idle-step", -1, "idle recovery: 0 normal, 1 fast, 2 fast with a sustained slowdown check")
++
+@@ -745,0 +751 @@
++	slow    bool
+@@ -768,0 +775,19 @@
++	// An idle download always satisfies the slowest-flow test. Once the
++	// group has grown, use sustained aggregate demand for the next step.
++	if *idleStep == 2 && duplex && low == 0 && w.current >= 2816 {
++		w.pending = false
++		if !eligible || !lowRate || w.current >= limit {
++			w.slow = false
++			return w.current
++		}
++		w.slow = !w.slow
++		if w.slow {
++			return w.current
++		}
++		step := 32
++		if total*8 < 8000*us {
++			step = 128
++		}
++		return min(w.current+step, limit)
++	}
++	w.slow = false
+@@ -771,0 +797,3 @@
++		if *idleStep > 0 && duplex && lowRate && low == 0 && w.current <= 2688 {
++			step = 256
++		}
+@@ -1210,0 +1239,4 @@
++		if *rejoin != 1 || (*idleStep < 0 || *idleStep > 2) {
++			log.Fatal("invalid idle recovery trial")
++		}
++		fmt.Printf("IDLE_STEP %d\n", *idleStep)
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,72 @@
++
++func TestIdleHold(t *testing.T) {
++	old, early, soft := *idleStep, *earlyStep, *softStep
++	defer func() { *idleStep, *earlyStep, *softStep = old, early, soft }()
++	*idleStep, *earlyStep, *softStep = 2, true, true
++	const us = 250000
++	w := liftWindow{current: 2304, initial: 896}
++	for i, trial := range []struct {
++		rate, low uint64
++		want      int
++	}{
++		{7000, 0, 2560}, {7900, 0, 2816},
++		{8300, 0, 2816}, {8500, 0, 2816}, {8500, 0, 2816},
++		{8400, 0, 2816}, {8000, 0, 2848},
++		{7999, 0, 2848}, {7999, 0, 2976},
++		{8200, 0, 2976}, {9100, 1, 2976},
++		{8100, 0, 2976}, {8100, 1, 3104},
++		{7000, 0, 3104}, {7000, 0, 3200}, {7000, 0, 3200},
++	} {
++		w.current = w.next(3200, us, trial.rate*us/8, trial.low, 1500*us/8)
++		if w.current != trial.want {
++			t.Fatalf("tick %d got %d want %d", i, w.current, trial.want)
++		}
++	}
++	w = liftWindow{current: 2880, initial: 896, slow: true, pending: true}
++	w.resume(true, nil, nil)
++	if w.slow || w.pending || w.current != 2304 {
++		t.Fatal("stale recovery state after resume")
++	}
++	for _, arm := range []int{0, 1, 2} {
++		*idleStep = arm
++		w = liftWindow{current: 2816, initial: 1536, pending: true}
++		if w.next(3200, us, 8200*us/8, 0, 1500*us/8) != 2944 {
++			t.Fatal("download-only growth changed")
++		}
++	}
++}
++
++func TestIdleStep(t *testing.T) {
++	old, early, soft := *idleStep, *earlyStep, *softStep
++	defer func() { *idleStep, *earlyStep, *softStep = old, early, soft }()
++	*earlyStep, *softStep = true, true
++	const us = 250000
++	for _, enabled := range []int{0, 1} {
++		*idleStep = enabled
++		for _, initial := range []int{896, 1536} {
++			for _, size := range []int{2240, 2560, 2688, 2720, 3168, 3200} {
++				for _, low := range []uint64{0, 1} {
++					w := liftWindow{current: size, initial: initial, pending: true}
++					step := 128
++					if initial == 896 && enabled == 1 && size <= 2688 && low == 0 {
++						step = 256
++					}
++					if got := w.next(3200, us, 7000*us/8, low, 1200*us/8); got != min(size+step, 3200) {
++						t.Fatalf("mode %d initial %d size %d low %d got %d", enabled, initial, size, low, got)
++					}
++				}
++			}
++		}
++		w := liftWindow{current: 2304, initial: 896}
++		if w.next(3200, us, 8500*us/8, 0, 1300*us/8) != 2304 || w.next(3200, us, 8500*us/8, 0, 1300*us/8) != 2336 {
++			t.Fatal("normal growth changed at 8500 Mbps")
++		}
++		if w.next(3200, us, 7000*us/8, 0, 1100*us/8) != 2336 {
++			t.Fatal("normal 32 KiB step changed below the reference window")
++		}
++		w.current = 2432
++		if w.next(3200, us, 7000*us/8, 0, 1100*us/8) != 2432 {
++			t.Fatal("growth without a fast download")
++		}
++	}
++}

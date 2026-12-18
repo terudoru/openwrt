@@ -1,0 +1,187 @@
+--- a/main.go
++++ b/main.go
+@@ -407,0 +408,4 @@
++	return setWindowSize(conn, size, *clampKiB)
++}
++
++func setWindowSize(conn *net.TCPConn, size, kib int) error {
+@@ -429 +433 @@
+-		window := receiveWindow(size, *clampKiB)
++		window := receiveWindow(size, kib)
+@@ -448,0 +453,79 @@
++// VM only. Measure both arms with the same timer and TCP_INFO reads.
++var liftKiB = flag.Int("lab-lift-kib", 0, "maximum adaptive clamp for eight downloads")
++
++type liftWindow struct {
++	timer   *time.Timer
++	last    time.Time
++	bytes   map[*net.TCPConn]uint64
++	current int
++	checks  int
++	updates int
++	pending bool
++}
++
++// Compare bits to elapsed microseconds times Mb/s. Require two consecutive
++// intervals of spare capacity, a fast stream and a lagging one per step.
++func (w *liftWindow) next(limit int, us, total, low, high uint64) int {
++	eligible := total*8 < 9000*us && low*8 < 1000*us && high*8 >= 1150*us
++	if eligible && w.pending && w.current < limit {
++		w.pending = false
++		return min(w.current+128, limit)
++	}
++	w.pending = eligible
++	return w.current
++}
++
++func received(c *net.TCPConn) (uint64, error) {
++	raw, err := c.SyscallConn()
++	if err != nil {
++		return 0, err
++	}
++	var inner error
++	var info [136]byte
++	err = raw.Control(func(fd uintptr) {
++		inner = getTCPOption(fd, syscall.TCP_INFO, info[:])
++	})
++	return binary.NativeEndian.Uint64(info[128:]), errors.Join(err, inner)
++}
++
++// Use the membership lock to serialize snapshots, socket changes and cleanup.
++// No transfer data is copied through the sampler.
++func (s *downloadSet) sample(w *liftWindow) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.lift != w {
++		return
++	}
++	now := time.Now()
++	var total, high uint64
++	low := ^uint64(0)
++	for c := range s.members {
++		n, err := received(c)
++		if err != nil || n < w.bytes[c] {
++			log.Fatalf("invalid receive counter: %v", err)
++		}
++		delta := n - w.bytes[c]
++		w.bytes[c] = n
++		total += delta
++		low = min(low, delta)
++		high = max(high, delta)
++	}
++	if !w.last.IsZero() {
++		us := uint64(now.Sub(w.last).Microseconds())
++		w.checks++
++		if next := w.next(*liftKiB, us, total, low, high); next != w.current {
++			for c := range s.members {
++				if err := setWindowSize(c, 3840<<10, next); err != nil {
++					log.Fatal(err)
++				}
++				w.updates++
++			}
++			w.current = next
++		}
++		fmt.Printf("LIFT %d %d %d %d %d %d %d %d\n",
++			*liftKiB, w.checks, us, total, low, high, w.current, w.updates)
++	}
++	w.last = now
++	w.timer = time.AfterFunc(250*time.Millisecond, func() { s.sample(w) })
++}
++
+@@ -449,0 +533 @@
++	lift                  *liftWindow
+@@ -465,0 +550,5 @@
++	if w := s.lift; w != nil {
++		w.timer.Stop()
++		s.lift = nil
++		fmt.Printf("LIFT_END %d %d %d %d\n", *liftKiB, w.checks, w.updates, w.current)
++	}
+@@ -487,0 +577,5 @@
++	}
++	if n == 8 && *liftKiB != 0 {
++		w := &liftWindow{current: *clampKiB, bytes: make(map[*net.TCPConn]uint64)}
++		s.lift = w
++		w.timer = time.AfterFunc(250*time.Millisecond, func() { s.sample(w) })
+@@ -565,0 +660,3 @@
++	if *liftKiB != 0 && (*clampKiB != 2432 || (*liftKiB != 2432 && *liftKiB != 2688 && *liftKiB != 3200)) {
++		log.Fatal("invalid adaptive window")
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -334,0 +335,76 @@
++
++func TestLiftWindow(t *testing.T) {
++	w := liftWindow{current: 2432}
++	// Convert integer Mb/s to the byte counts for each sampling interval.
++	check := func(ms, sum, low, high, want int) {
++		t.Helper()
++		factor := uint64(ms * 125)
++		got := w.next(3200, uint64(ms*1000), uint64(sum)*factor, uint64(low)*factor, uint64(high)*factor)
++		if got != want {
++			t.Fatalf("got %d KiB, want %d", got, want)
++		}
++		w.current = got
++	}
++	check(250, 8100, 600, 1200, 2432)
++	check(250, 9000, 600, 1200, 2432)
++	check(250, 8100, 600, 1200, 2432)
++	check(250, 8100, 600, 1149, 2432)
++	check(250, 8300, 600, 1200, 2432)
++	check(250, 8300, 1000, 1200, 2432)
++	for i := 0; i < 8; i++ {
++		check(275, 8100, 600, 1150, w.current)
++		check(300, 8100, 600, 1150, min(3200, w.current+128))
++	}
++	if w.current != 3200 {
++		t.Fatal("failed to reach ceiling")
++	}
++	w = liftWindow{current: 2432}
++	for _, want := range []int{2432, 2560, 2560, 2688, 2688, 2688} {
++		w.current = w.next(2688, 250000, 250000000, 12000000, 39000000)
++		if w.current != want {
++			t.Fatalf("two-step window is %d, expected %d", w.current, want)
++		}
++	}
++	w = liftWindow{current: 2432}
++	for i := 0; i < 5; i++ {
++		if w.next(2432, 250000, 250000000, 12000000, 39000000) != 2432 {
++			t.Fatal("control window changed")
++		}
++	}
++}
++
++func TestLiftRecovery(t *testing.T) {
++	old := *liftKiB
++	*liftKiB = 3200
++	defer func() { *liftKiB = old }()
++	s := downloadSet{members: make(map[*net.TCPConn]struct{})}
++	var peers [8]*net.TCPConn
++	for i := range peers {
++		a, b := tcpPair(t)
++		defer a.Close()
++		defer b.Close()
++		peers[i] = a
++		if err := s.change(a, true, 3840, setReceiveSize); err != nil {
++			t.Fatal(err)
++		}
++	}
++	s.mu.Lock()
++	stale := s.lift
++	s.mu.Unlock()
++	if stale == nil {
++		t.Fatal("missing timer")
++	}
++	var restored int
++	if err := s.change(peers[0], false, 3840, func(_ *net.TCPConn, size int) error {
++		if size == 32<<20 {
++			restored++
++		}
++		return nil
++	}); err != nil {
++		t.Fatal(err)
++	}
++	s.sample(stale)
++	if restored != 7 || s.lift != nil {
++		t.Fatal("stale timer or failed window restoration")
++	}
++}

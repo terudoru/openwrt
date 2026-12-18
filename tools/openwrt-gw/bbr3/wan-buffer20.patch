@@ -1,0 +1,55 @@
+--- a/net/ipv4/tcp_bbr.c
++++ b/net/ipv4/tcp_bbr.c
+@@ -564,0 +565,49 @@
++/* Lab WAN only. Compare the final CRUISE window with the same
++ * loss history and inflight_lo, after all the usual BBR limits.
++ * Keep the probe phases, pacing, and CRUISE entry test unchanged.
++ */
++static bool lab_buffer20_guard __read_mostly;
++module_param_named(lab_buffer20_guard, lab_buffer20_guard, bool, 0600);
++static DEFINE_PER_CPU(unsigned long, lab_buffer20_checks);
++static DEFINE_PER_CPU(unsigned long, lab_buffer20_eligible);
++static DEFINE_PER_CPU(unsigned long, lab_buffer20_applied);
++
++static int lab_read_buffer20(char *buf, const struct kernel_param *kp)
++{
++	unsigned long checks = 0, eligible = 0, applied = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		checks += READ_ONCE(per_cpu(lab_buffer20_checks, cpu));
++		eligible += READ_ONCE(per_cpu(lab_buffer20_eligible, cpu));
++		applied += READ_ONCE(per_cpu(lab_buffer20_applied, cpu));
++	}
++	return scnprintf(buf, PAGE_SIZE, "%lu %lu %lu\n", checks, eligible, applied);
++}
++
++static const struct kernel_param_ops lab_buffer20_ops = { .get = lab_read_buffer20 };
++module_param_cb(lab_buffer20_stats, &lab_buffer20_ops, NULL, 0400);
++
++static u32 lab_cruise_cwnd(const struct sock *sk, u32 cwnd)
++{
++	const struct bbr *bbr = inet_csk_ca(sk);
++	u32 hi, reserve, candidate;
++
++	if (inet_csk(sk)->icsk_ca_ops != &lab_m[1] ||
++	    bbr->mode != BBR_PROBE_BW || bbr->cycle_idx != BBR_BW_PROBE_CRUISE)
++		return cwnd;
++	this_cpu_inc(lab_buffer20_checks);
++	hi = bbr->inflight_hi;
++	if (!hi || hi == ~0U)
++		return cwnd;
++	reserve = ((u64)hi * (BBR_UNIT * 20 / 100)) >> BBR_SCALE;
++	candidate = max_t(u32, hi - max(reserve, 1U), bbr_param(sk, cwnd_min_target));
++	if (candidate >= cwnd)
++		return cwnd;
++	this_cpu_inc(lab_buffer20_eligible);
++	if (!READ_ONCE(lab_buffer20_guard))
++		return cwnd;
++	this_cpu_inc(lab_buffer20_applied);
++	return candidate;
++}
++
+@@ -1445 +1494 @@
+-	tcp_snd_cwnd_set(tp, min(cap, tcp_snd_cwnd(tp)));
++	tcp_snd_cwnd_set(tp, lab_cruise_cwnd(sk, min(cap, tcp_snd_cwnd(tp))));

@@ -1,0 +1,38 @@
+--- a/main.go
++++ b/main.go
+@@ -235,0 +236,27 @@
++// The lab variant only touches the outbound connection, never the LAN socket.
++var wanLowat = flag.Int("lab-wan-lowat", 0, "TCP_NOTSENT_LOWAT for the WAN socket only, in bytes")
++
++func configureWAN(conn *net.TCPConn) error {
++	if *wanLowat == 0 {
++		return nil
++	}
++	const tcpNotSentLowat = 25
++	raw, err := conn.SyscallConn()
++	if err != nil {
++		return err
++	}
++	var sockErr error
++	err = raw.Control(func(fd uintptr) {
++		sockErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, tcpNotSentLowat, *wanLowat)
++		if sockErr != nil {
++			return
++		}
++		var actual int
++		actual, sockErr = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_TCP, tcpNotSentLowat)
++		if sockErr == nil && actual != *wanLowat {
++			sockErr = fmt.Errorf("TCP_NOTSENT_LOWAT is %d, expected %d", actual, *wanLowat)
++		}
++	})
++	return errors.Join(err, sockErr)
++}
++
+@@ -248 +275,6 @@
+-	return relay(client, upstream.(*net.TCPConn))
++	tcp := upstream.(*net.TCPConn)
++	if err := configureWAN(tcp); err != nil {
++		tcp.Close()
++		return fmt.Errorf("configure WAN socket: %w", err)
++	}
++	return relay(client, tcp)

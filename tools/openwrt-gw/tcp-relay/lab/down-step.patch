@@ -1,0 +1,13 @@
+--- a/main.go
++++ b/main.go
+@@ -1292 +1292 @@
+-		if (*downloadRatio != 64 && *downloadRatio != 96) || *openingKiB != 1536 || !*checkUploads ||
++		if (*downloadRatio != 32 && *downloadRatio != 64 && *downloadRatio != 96) || *openingKiB != 1536 || !*checkUploads ||
+@@ -1299 +1299 @@
+-		if *downloadRatio != 64 || *flight8 < 0 || *flight8 > 2 {
++		if (*downloadRatio != 64 && (*downloadRatio != 32 || *flight8 != 2)) || *flight8 < 0 || *flight8 > 2 {
+--- a/main_test.go
++++ b/main_test.go
+@@ -216 +216 @@
+-	for _, ratio := range []int{64, 96} {
++	for _, ratio := range []int{32, 64, 96} {

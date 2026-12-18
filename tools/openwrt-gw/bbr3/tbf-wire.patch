@@ -1,0 +1,96 @@
+--- a/net/sched/sch_tbf.c
++++ b/net/sched/sch_tbf.c
+@@ -15,0 +16,3 @@
++#include <linux/ip.h>
++#include <linux/ipv6.h>
++#include <linux/tcp.h>
+@@ -274,0 +278,64 @@
++/* The two lab veths carry IPv6 TCP or IPv4/TCP inside IPv6. Count
++ * Ethernet serialization on each segment, while keeping tc statistics,
++ * the queue limit and GSO intact. No VLAN tags or extension headers.
++ */
++struct lab_totals {
++	u64 raw, wire, frames, inner, native, invalid;
++};
++static struct lab_totals lab_links[2];
++
++static int lab_get_wire(char *buf, const struct kernel_param *kp)
++{
++	int i, len = 0;
++
++	for (i = 0; i < ARRAY_SIZE(lab_links); i++) {
++		struct lab_totals *t = &lab_links[i];
++
++		len += scnprintf(buf + len, PAGE_SIZE - len,
++				 "%llu %llu %llu %llu %llu %llu%c",
++				 READ_ONCE(t->raw), READ_ONCE(t->wire),
++				 READ_ONCE(t->frames), READ_ONCE(t->inner),
++				 READ_ONCE(t->native), READ_ONCE(t->invalid),
++				 i ? '\n' : ' ');
++	}
++	return len;
++}
++
++static const struct kernel_param_ops lab_wire_ops = { .get = lab_get_wire };
++module_param_cb(lab_wire_stats, &lab_wire_ops, NULL, 0400);
++
++static unsigned int lab_wire_cost(const struct sk_buff *skb, unsigned int n,
++				  unsigned int *inner)
++{
++	unsigned int hdr = ETH_HLEN + sizeof(struct ipv6hdr);
++	struct ipv6hdr ip6;
++	struct tcphdr tcp;
++	struct iphdr ip;
++
++	if (!skb_is_gso(skb))
++		return max_t(unsigned int, skb->len, ETH_ZLEN) + 24;
++	if (!n || skb->protocol != htons(ETH_P_IPV6) ||
++	    skb_copy_bits(skb, ETH_HLEN, &ip6, sizeof(ip6)))
++		return 0;
++	if (ip6.nexthdr == IPPROTO_IPIP) {
++		if (skb_copy_bits(skb, hdr, &ip, sizeof(ip)) ||
++		    ip.version != 4 || ip.ihl != 5 || ip.protocol != IPPROTO_TCP)
++			return 0;
++		hdr += sizeof(ip);
++	} else if (ip6.nexthdr != IPPROTO_TCP) {
++		return 0;
++	}
++	if (skb_copy_bits(skb, hdr, &tcp, sizeof(tcp)) || tcp.doff < 5)
++		return 0;
++	hdr += __tcp_hdrlen(&tcp);
++	if (skb->len <= hdr || hdr + skb_shinfo(skb)->gso_size > ETH_FRAME_LEN ||
++	    DIV_ROUND_UP(skb->len - hdr, skb_shinfo(skb)->gso_size) != n)
++		return 0;
++	if (ip6.nexthdr == IPPROTO_IPIP)
++		*inner = n - 1;
++	/* Ethernet header is already in skb->len. Each frame also costs
++	 * 8 bytes preamble/SFD, 4 FCS and 12 byte-times interframe gap.
++	 */
++	return skb->len + (n - 1) * hdr + 24 * n;
++}
++
+@@ -287,0 +355,14 @@
++		const char *name = qdisc_dev(sch)->name;
++		struct lab_totals *t = NULL;
++		unsigned int n = skb_is_gso(skb) ? skb_shinfo(skb)->gso_segs : 1;
++		unsigned int inner = 0, wire = 0;
++
++		if (!strcmp(name, "uplink"))
++			t = &lab_links[0];
++		else if (!strcmp(name, "downlink"))
++			t = &lab_links[1];
++		if (t) {
++			wire = lab_wire_cost(skb, n, &inner);
++			if (wire)
++				len = wire;
++		}
+@@ -306,0 +388,9 @@
++			/* One root TBF writer per link. Never count failed peeks. */
++			if (t) {
++				t->raw += qdisc_pkt_len(skb);
++				t->wire += len;
++				t->frames += n;
++				t->inner += inner;
++				t->native += wire ? n - 1 - inner : 0;
++				t->invalid += !wire;
++			}

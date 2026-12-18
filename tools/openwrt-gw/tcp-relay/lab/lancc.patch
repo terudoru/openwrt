@@ -1,0 +1,136 @@
+--- a/main.go
++++ b/main.go
+@@ -102,0 +103,86 @@
++// VM-only comparison. Changing congestion control on the LAN socket
++// leaves the dialled WAN socket and both test endpoints untouched.
++var lanCC = flag.String("lab-lan-cc", "", "measure each relay leg with bbr or cubic toward the client")
++
++func setLANCC(c *net.TCPConn, cc string) error {
++	if cc != "bbr" && cc != "cubic" {
++		return fmt.Errorf("invalid LAN congestion control %q", cc)
++	}
++	// Preserve the kernel default in the control arm.
++	if cc == "bbr" {
++		return nil
++	}
++	raw, err := c.SyscallConn()
++	if err != nil {
++		return err
++	}
++	var inner error
++	err = raw.Control(func(fd uintptr) {
++		inner = syscall.SetsockoptString(int(fd), syscall.IPPROTO_TCP, syscall.TCP_CONGESTION, cc)
++	})
++	return errors.Join(err, inner)
++}
++
++type legStats struct {
++	cc           string
++	sent, resent uint64
++	segments     uint32
++}
++
++// Linux x86-64 UAPI offsets checked at build time in the C probe.
++func getTCPOption(fd uintptr, opt uintptr, dst []byte) error {
++	size := uint32(len(dst))
++	_, _, errno := syscall.Syscall6(syscall.SYS_GETSOCKOPT, fd, syscall.IPPROTO_TCP, opt,
++		uintptr(unsafe.Pointer(&dst[0])), uintptr(unsafe.Pointer(&size)), 0)
++	if errno != 0 {
++		return errno
++	}
++	if int(size) != len(dst) {
++		return fmt.Errorf("TCP option %d returned %d bytes, want %d", opt, size, len(dst))
++	}
++	return nil
++}
++
++func readLeg(c *net.TCPConn, want string) (legStats, error) {
++	var result legStats
++	raw, err := c.SyscallConn()
++	if err != nil {
++		return result, err
++	}
++	var inner error
++	err = raw.Control(func(fd uintptr) {
++		var cc [16]byte
++		var info [216]byte
++		if inner = getTCPOption(fd, syscall.TCP_CONGESTION, cc[:]); inner != nil {
++			return
++		}
++		result.cc, _, _ = strings.Cut(string(cc[:]), "\x00")
++		if result.cc != want {
++			inner = fmt.Errorf("expected %s, got %s", want, result.cc)
++			return
++		}
++		if inner = getTCPOption(fd, syscall.TCP_INFO, info[:]); inner != nil {
++			return
++		}
++		result.sent = binary.NativeEndian.Uint64(info[200:208])
++		result.resent = binary.NativeEndian.Uint64(info[208:216])
++		result.segments = binary.NativeEndian.Uint32(info[100:104])
++	})
++	return result, errors.Join(err, inner)
++}
++
++func reportLegs(client, upstream *net.TCPConn) error {
++	lan, err := readLeg(client, *lanCC)
++	if err != nil {
++		return err
++	}
++	wan, err := readLeg(upstream, "bbr")
++	if err != nil {
++		return err
++	}
++	_, err = fmt.Printf("LEGS %d %s %d %d %d %s %d %d %d\n",
++		upstream.RemoteAddr().(*net.TCPAddr).Port,
++		lan.cc, lan.sent, lan.resent, lan.segments, wan.cc, wan.sent, wan.resent, wan.segments)
++	return err
++}
++
+@@ -106,0 +193,5 @@
++	if *lanCC != "" {
++		if err := setLANCC(client, *lanCC); err != nil {
++			return err
++		}
++	}
+@@ -127 +218,5 @@
+-	return errors.Join(first, <-results)
++	err := errors.Join(first, <-results)
++	if err == nil && *lanCC != "" {
++		return reportLegs(client, upstream)
++	}
++	return err
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,31 @@
++
++func TestLANControl(t *testing.T) {
++	client, lan := tcpPair(t)
++	defer client.Close()
++	defer lan.Close()
++	if err := setLANCC(lan, "not-a-mode"); err == nil {
++		t.Fatal("accepted an invalid mode")
++	}
++	if err := setLANCC(lan, "cubic"); err != nil {
++		t.Fatal(err)
++	}
++	if err := setLANCC(lan, "bbr"); err != nil {
++		t.Fatal(err)
++	}
++	// The control path must leave the socket as it found it.
++	if _, err := readLeg(lan, "bbr"); err == nil {
++		t.Fatal("wrong mode accepted")
++	}
++	const payload = "one downstream record"
++	if _, err := io.WriteString(lan, payload); err != nil {
++		t.Fatal(err)
++	}
++	var buf [len(payload)]byte
++	if _, err := io.ReadFull(client, buf[:]); err != nil || string(buf[:]) != payload {
++		t.Fatalf("payload: %q, %v", buf, err)
++	}
++	stats, err := readLeg(lan, "cubic")
++	if err != nil || stats.sent-stats.resent != uint64(len(payload)) {
++		t.Fatalf("counters: %+v, %v", stats, err)
++	}
++}

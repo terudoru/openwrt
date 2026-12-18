@@ -1,0 +1,85 @@
+--- a/main.go
++++ b/main.go
+@@ -463,1 +463,2 @@
+-var checkUploads = flag.Bool("lab-check-uploads", false, "skip the initial reduction when clients are uploading")
++var checkUploads = flag.Bool("lab-check-uploads", false, "select the opening window according to concurrent uploads")
++var creditRatio = flag.Int("lab-credit-ratio", 0, "aggregate KiB per extra KiB of receive window during startup")
+@@ -492,0 +494,3 @@
++		if *creditRatio != 0 {
++			chosen = 896
++		}
+@@ -497,0 +502,13 @@
++// Only the eight-download group with concurrent uploads starts at 896 KiB.
++// Use aggregate byte progress so that a slow flow cannot hold the whole group.
++func creditWindow(ratio int, us int64, total uint64) int {
++	if us >= 240000 {
++		return 2432
++	}
++	if total <= 8<<20 {
++		return 896
++	}
++	earned := (total - 8<<20) / (uint64(ratio) << 10)
++	return 896 + int(min(earned, 1536))
++}
++
+@@ -525,1 +542,5 @@
+-	if next := openingWindow(w.initial, us, least); next != w.current {
++	next := openingWindow(w.initial, us, least)
++	if w.initial == 896 {
++		next = creditWindow(*creditRatio, us, total)
++	}
++	if next != w.current {
+@@ -765,0 +787,6 @@
++	if *creditRatio != 0 {
++		if !*checkUploads || *openingKiB != 1536 || (*creditRatio != 16 && *creditRatio != 32 && *creditRatio != 64) {
++			log.Fatal("invalid startup credit configuration")
++		}
++		fmt.Printf("CREDIT %d\n", *creditRatio)
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -495,0 +496,44 @@
++
++func TestCreditWindow(t *testing.T) {
++	for _, ratio := range []int{16, 32, 64} {
++		unit := uint64(ratio) << 10
++		for k := 0; k <= 1536; k++ {
++			boundary := 8<<20 + uint64(k)*unit
++			if creditWindow(ratio, 100000, boundary) != 896+k ||
++				creditWindow(ratio, 239999, boundary-1) != max(896, 895+k) {
++				t.Fatalf("wrong window at ratio %d step %d", ratio, k)
++			}
++		}
++		if creditWindow(ratio, 239999, 0) != 896 || creditWindow(ratio, 240000, 0) != 2432 ||
++			creditWindow(ratio, 40000, ^uint64(0)) != 2432 {
++			t.Fatal("deadline or saturation")
++		}
++	}
++}
++
++func TestCreditUploadDetection(t *testing.T) {
++	old := *creditRatio
++	*creditRatio = 32
++	defer func() { *creditRatio = old }()
++	var s downloadSet
++	client, peer := tcpPair(t)
++	s.trackClient(peer, true)
++	check := func(want int) {
++		t.Helper()
++		if got, err := s.chooseOpening(1536); err != nil || got != want {
++			t.Fatal(got, err, want)
++		}
++	}
++	for _, n := range []int{65535, 1} {
++		check(1536)
++		if _, err := client.Write(make([]byte, n)); err != nil {
++			t.Fatal(err)
++		}
++		if _, err := io.ReadFull(peer, make([]byte, n)); err != nil {
++			t.Fatal(err)
++		}
++	}
++	check(896)
++	s.trackClient(peer, false)
++	check(1536)
++}

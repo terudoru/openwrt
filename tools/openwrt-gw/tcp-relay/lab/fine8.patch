@@ -1,0 +1,51 @@
+--- a/main.go
++++ b/main.go
+@@ -782 +782 @@
+-var coast8 = flag.Int("lab-coast8", -1, "duplex receive window hold near line rate (0 off, 1 on)")
++var coast8 = flag.Int("lab-coast8", -1, "duplex hold at 9100 Mbit/s (1 standard, 3 fine growth)")
+@@ -810 +810 @@
+-	if duplex && *coast8 == 1 {
++	if duplex && *coast8 > 0 {
+@@ -886,0 +887,7 @@
++	// Close to line rate, reduce the aggregate step across eight connections
++	// from 256 to 64 KiB. Keep the normal response below 8.5 Gbit/s.
++	lowRate := total*8 < 8500*us
++	smallStep := 32
++	if duplex && *coast8 == 3 && !lowRate {
++		smallStep = 8
++	}
+@@ -891,3 +898,2 @@
+-		return min(w.current+32, 2432, limit)
+-	}
+-	lowRate := total*8 < 8500*us
++		return min(w.current+smallStep, 2432, limit)
++	}
+@@ -898 +904 @@
+-			step = 32
++			step = smallStep
+@@ -1327 +1333 @@
+-		if (*coast8 != 0 && *coast8 != 1) || *liftKiB != 3200 || *flight8 != 2 || *rebound != 2 ||
++		if (*coast8 != 1 && *coast8 != 3) || *liftKiB != 3200 || *flight8 != 2 || *rebound != 2 ||
+--- a/main_test.go
++++ b/main_test.go
+@@ -48,0 +49,20 @@
++	soft := *softStep
++	defer func() { *softStep = soft }()
++	*coast8, *softStep = 3, true
++	w = liftWindow{initial: 896, current: 2240}
++	check(9099, 2248, 0)
++	check(9100, 2248, 2)
++	check(8500, 2248, 1)
++	check(8500, 2256, 0)
++	check(8499, 2288, 0)
++	w.current = 2424
++	check(8499, 2432, 0)
++	// Two uneven samples use a small step, a deep dip an immediate one.
++	for i, rate := range []uint64{8800, 8800, 8400} {
++		w.current = w.next(3200, 250000, rate*31250, 900*31250, 1200*31250)
++		if w.current != []int{2432, 2440, 2568}[i] || w.pending != (i == 0) {
++			t.Fatalf("uneven sample %d got %+v", i, w)
++		}
++	}
++	w = liftWindow{initial: 1536, current: 2240}
++	check(9100, 2240, 0)

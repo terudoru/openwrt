@@ -1,0 +1,13 @@
+--- a/main.go
++++ b/main.go
+@@ -931,0 +932 @@
++	start := monoUS()
+@@ -980,0 +982 @@
++	fmt.Printf("CROSS_TICK %d %d %d\n", seq, start, monoUS())
+@@ -1327,2 +1329,2 @@
+-		if (*coast8 != 0 && *coast8 != 1) || *liftKiB != 3200 || *flight8 != 2 || *rebound != 2 ||
+-			!*inletEarly || *inlet != 2048 || *guard8 != 0 || *marginCC != "bbr_m1" {
++		if *coast8 != 1 || *liftKiB != 3200 || *flight8 != 2 || *rebound != 2 ||
++			!*inletEarly || *inlet != 2048 || *guard8 != 0 || (*marginCC != "bbr_m1" && *marginCC != "bbr_m2") {
+@@ -1331,0 +1334 @@
++		fmt.Printf("BURST8 %s\n", *marginCC)

@@ -1,0 +1,50 @@
+--- a/main.go
++++ b/main.go
+@@ -690,0 +691,5 @@
++	// Both curves reach 1792 KiB at 64 MiB. Rejoin the normal
++	// taper there without a jump or a change to the 240 ms deadline.
++	if *coast8 == 6 && total < 64<<20 {
++		return min(2240, creditWindow(64, us, total))
++	}
+@@ -782 +787 @@
+-var coast8 = flag.Int("lab-coast8", -1, "duplex receive window hold near line rate (0 off, 1 on)")
++var coast8 = flag.Int("lab-coast8", -1, "duplex hold at 9100 Mbit/s (1 reference, 6 slower early growth)")
+@@ -810 +815 @@
+-	if duplex && *coast8 == 1 {
++	if duplex && *coast8 > 0 {
+@@ -1327 +1332,2 @@
+-		if (*coast8 != 0 && *coast8 != 1) || *liftKiB != 3200 || *flight8 != 2 || *rebound != 2 ||
++		if (*coast8 != 1 && *coast8 != 6) || *pivotMiB != 32 || *tailRatio != 256 ||
++			*liftKiB != 3200 || *flight8 != 2 || *rebound != 2 ||
+--- a/main_test.go
++++ b/main_test.go
+@@ -47,0 +48,29 @@
++	}
++	*coast8 = 6
++	w = liftWindow{initial: 896, current: 2240}
++	check(9100, 2240, 2)
++	check(8999, 2240, 1)
++	check(8999, 2272, 0)
++	for _, c := range []struct {
++		bytes uint64
++		want  int
++	}{
++		{0, 896},
++		{8 << 20, 896},
++		{8<<20 + 65535, 896},
++		{8<<20 + 65536, 897},
++		{32 << 20, 1280},
++		{64<<20 - 1, 1791},
++		{64 << 20, 1792},
++		{64<<20 + 262143, 1792},
++		{64<<20 + 262144, 1793},
++		{176 << 20, 2240},
++	} {
++		if got := taperWindow(32, 256, 239999, c.bytes); got != c.want ||
++			taperWindow(32, 256, 240000, c.bytes) != 2240 {
++			t.Fatalf("early growth at %d bytes got %d want %d or missed deadline", c.bytes, got, c.want)
++		}
++	}
++	*coast8 = 1
++	if taperWindow(32, 256, 239999, 32<<20) != 1664 || taperWindow(32, 256, 239999, 64<<20) != 1792 {
++		t.Fatal("reference curve changed")

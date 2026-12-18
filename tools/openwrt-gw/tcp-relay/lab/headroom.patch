@@ -1,0 +1,73 @@
+--- a/main.go
++++ b/main.go
+@@ -562,0 +563,3 @@
++var softStep = flag.Bool("lab-soft-step", false, "use 32 KiB steps near 9 Gbit/s")
++var earlyStep = flag.Bool("lab-early-step", false, "allow a single low sample below 8.5 Gbit/s")
++
+@@ -574,2 +577,2 @@
+-// Compare bits to elapsed microseconds times Mb/s. Require two consecutive
+-// intervals of spare capacity, a fast stream and a lagging one per step.
++// The startup window identifies concurrent uploads. Leave isolated downloads
++// and all control runs on the original two-sample decision.
+@@ -578,3 +581,9 @@
+-	if eligible && w.pending && w.current < limit {
+-		w.pending = false
+-		return min(w.current+128, limit)
++	duplex := w.initial == 896
++	lowRate := total*8 < 8500*us
++	if eligible && (w.pending || (duplex && *earlyStep && lowRate)) && w.current < limit {
++		w.pending = false
++		step := 128
++		if duplex && *softStep && !lowRate {
++			step = 32
++		}
++		return min(w.current+step, limit)
+@@ -792,0 +802,6 @@
++	if *softStep || *earlyStep {
++		if *creditRatio != 32 {
++			log.Fatal("headroom test requires startup credit ratio 32")
++		}
++		fmt.Printf("HEADROOM %t %t\n", *softStep, *earlyStep)
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -539,0 +540,39 @@
++
++func TestHeadroom(t *testing.T) {
++	oldSoft, oldEarly := *softStep, *earlyStep
++	defer func() { *softStep, *earlyStep = oldSoft, oldEarly }()
++	const us = 250000
++	for _, soft := range []bool{false, true} {
++		for _, early := range []bool{false, true} {
++			*softStep, *earlyStep = soft, early
++			for _, initial := range []int{896, 1536, 2432} {
++				small := 128
++				if initial == 896 && soft {
++					small = 32
++				}
++				first := 0
++				if initial == 896 && early {
++					first = 128
++				}
++				check := func(start int, pending bool, total, low, high uint64, want int, next bool) {
++					t.Helper()
++					w := liftWindow{initial: initial, pending: pending, current: start}
++					if got := w.next(3200, us, total, low, high); got != want || w.pending != next {
++						t.Fatalf("initial %d soft %t early %t: got %d %t want %d %t", initial, soft, early, got, w.pending, want, next)
++					}
++				}
++				const cut, stop, low, high = 8500 * us / 8, 9000 * us / 8, 1000 * us / 8, 1150 * us / 8
++				check(2432, false, cut-1, low-1, high, 2432+first, first == 0)
++				check(2432, true, cut-1, low-1, high, 2560, false)
++				check(2432, false, cut, low-1, high, 2432, true)
++				check(2432, true, cut, low-1, high, 2432+small, false)
++				check(2432, true, stop-1, low-1, high, 2432+small, false)
++				check(2432, true, stop, low-1, high, 2432, false)
++				check(2432, true, cut-1, low, high, 2432, false)
++				check(2432, true, cut-1, low-1, high-1, 2432, false)
++				check(3168, true, cut-1, low-1, high, 3200, false)
++				check(3200, true, cut, low-1, high, 3200, true)
++			}
++		}
++	}
++}

@@ -1,0 +1,59 @@
+--- a/main.go
++++ b/main.go
+@@ -566,0 +567,13 @@
++// VM only. Change the slope once per eight-download group. The switch
++// depends on aggregate bytes, never on a test clock, address or port.
++var stepMiB = flag.Int("lab-step-mib", 0, "start slower window growth after this many MiB")
++
++func takeoffWindow(step int, us int64, total uint64) int {
++	pivot := uint64(step) << 20
++	if step == 0 || total <= pivot || us >= 240000 {
++		return creditWindow(32, us, total)
++	}
++	base := creditWindow(32, us, pivot)
++	return min(2432, base+int((total-pivot)/(128<<10)))
++}
++
+@@ -596,0 +610,3 @@
++		if *stepMiB != 0 {
++			next = takeoffWindow(*stepMiB, us, total)
++		}
+@@ -967,0 +984,6 @@
++	if *stepMiB != 0 {
++		if (*stepMiB != 24 && *stepMiB != 40) || !*trace || *creditRatio != 32 || !*earlyStep || !*softStep {
++			log.Fatal("invalid two-stage startup credit settings")
++		}
++		fmt.Printf("TAKEOFF %d 128\n", *stepMiB)
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -631,0 +632,29 @@
++
++func TestTakeoffWindow(t *testing.T) {
++	for _, tt := range []struct {
++		step, atSwitch, full int
++	}{
++		{24, 1408, 152},
++		{40, 1920, 104},
++	} {
++		point := uint64(tt.step) << 20
++		full := uint64(tt.full) << 20
++		for _, sample := range []struct {
++			n    uint64
++			want int
++		}{
++			{0, 896}, {8 << 20, 896}, {(8 << 20) + 32768, 897},
++			{point - 1, tt.atSwitch - 1}, {point, tt.atSwitch},
++			{point + 131071, tt.atSwitch}, {point + 131072, tt.atSwitch + 1},
++			{full - 1, 2431}, {full, 2432}, {^uint64(0), 2432},
++		} {
++			if got := takeoffWindow(tt.step, 239999, sample.n); got != sample.want {
++				t.Fatalf("step %d bytes %d got %d, want %d", tt.step, sample.n, got, sample.want)
++			}
++			if takeoffWindow(tt.step, 240000, sample.n) != 2432 ||
++				takeoffWindow(0, 239999, sample.n) != creditWindow(32, 239999, sample.n) {
++				t.Fatal("deadline or control changed")
++			}
++		}
++	}
++}

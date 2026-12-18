@@ -1,0 +1,69 @@
+--- a/main.go
++++ b/main.go
+@@ -368,0 +369,2 @@
++var shorten = flag.Bool("lab-shorten", false, "use 1250 us after 12 ms of pending WAN dials")
++
+@@ -372,2 +374,4 @@
+-	mu   sync.Mutex
+-	next time.Time
++	mu    sync.Mutex
++	next  time.Time
++	count int
++	trace [16][2]int64
+@@ -385,0 +390,11 @@
++	if *shorten {
++		// Affects only the next reservation. Never move an assigned slot.
++		wait := slot.Sub(now)
++		if wait >= 12*time.Millisecond {
++			step = 1250 * time.Microsecond
++		}
++		if s.count < len(s.trace) {
++			s.trace[s.count] = [2]int64{wait.Microseconds(), step.Microseconds()}
++			s.count++
++		}
++	}
+@@ -765,0 +781,12 @@
++	if *shorten {
++		if *startGap != 1875 || !*checkUploads || *openingKiB != 1536 {
++			log.Fatal("invalid mixed dial schedule")
++		}
++		defer func() {
++			starts.mu.Lock()
++			defer starts.mu.Unlock()
++			for i, sample := range starts.trace[:starts.count] {
++				fmt.Printf("DIAL %d %d %d\n", i+1, sample[0], sample[1])
++			}
++		}()
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -495,0 +496,29 @@
++
++func TestShortenSchedule(t *testing.T) {
++	old := *shorten
++	*shorten = true
++	defer func() { *shorten = old }()
++	now := time.Unix(1, 0)
++	step := 1875 * time.Microsecond
++	var s dialSchedule
++	for i := 0; i < 16; i++ {
++		want := time.Duration(min(i, 7))*step + time.Duration(max(0, i-7))*1250*time.Microsecond
++		if got := s.reserve(now, step).Sub(now); got != want {
++			t.Fatalf("slot %d delayed by %v, want %v", i, got, want)
++		}
++	}
++	if next := now.Add(time.Second); !s.reserve(next, step).Equal(next) || !s.next.Equal(next.Add(step)) {
++		t.Fatal("unexpected delay after idle")
++	}
++	for _, us := range []int{11999, 12000} {
++		slot := now.Add(time.Duration(us) * time.Microsecond)
++		q := dialSchedule{next: slot}
++		want := step
++		if us == 12000 {
++			want = 1250 * time.Microsecond
++		}
++		if !q.reserve(now, step).Equal(slot) || q.next.Sub(slot) != want || q.trace[0][1] != want.Microseconds() {
++			t.Fatalf("invalid interval after %d us", us)
++		}
++	}
++}

@@ -1,0 +1,82 @@
+--- a/main.go
++++ b/main.go
+@@ -447 +447 @@
+-	if kib != 0 && size == 3840<<10 {
++	if kib != 0 && (size == 3840<<10 || size == 4608<<10) {
+@@ -454,0 +455,26 @@
++
++var wanRXKiB = flag.Int("lab-wan-rx-kib", 0, "WAN buffer for the last three window steps")
++
++func liftBuffer(window, maxKiB int) int {
++	if window > 2816 && maxKiB != 0 {
++		return maxKiB << 10
++	}
++	return 3840 << 10
++}
++
++// On the first departure read back all eight buffers before the group resets.
++func verifyLiftBuffer(c *net.TCPConn, want int) error {
++	raw, err := c.SyscallConn()
++	if err != nil {
++		return err
++	}
++	var inner error
++	err = raw.Control(func(fd uintptr) {
++		var actual int
++		actual, inner = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF)
++		if inner == nil && actual != want {
++			inner = fmt.Errorf("final WAN buffer %d, want %d", actual, want)
++		}
++	})
++	return errors.Join(err, inner)
++}
+@@ -518 +544 @@
+-				if err := setWindowSize(c, 3840<<10, next); err != nil {
++				if err := setWindowSize(c, liftBuffer(next, *wanRXKiB), next); err != nil {
+@@ -552,0 +579,15 @@
++		if *wanRXKiB != 0 {
++			if join || n != 7 {
++				return errors.New("expected exactly eight overlapping downloads")
++			}
++			size := liftBuffer(w.current, *wanRXKiB)
++			if err := verifyLiftBuffer(conn, size); err != nil {
++				return err
++			}
++			for c := range s.members {
++				if err := verifyLiftBuffer(c, size); err != nil {
++					return err
++				}
++			}
++			fmt.Printf("WANSPACE %d %d %d %d\n", *wanRXKiB, w.current, size, n+1)
++		}
+@@ -659,0 +701,3 @@
++	if *wanRXKiB != 0 && (*liftKiB != 3200 || (*wanRXKiB != 3840 && *wanRXKiB != 4608)) {
++		log.Fatal("invalid WAN buffer experiment")
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -410,0 +411,24 @@
++
++func TestLiftBuffer(t *testing.T) {
++	c, _ := tcpPair(t)
++	for _, maximum := range []int{3840, 4608} {
++		for k := 2432; k <= 3200; k += 128 {
++			want := 3840 << 10
++			if k >= 2944 && maximum == 4608 {
++				want = 4608 << 10
++			}
++			if err := setWindowSize(c, liftBuffer(k, maximum), k); err != nil {
++				t.Fatal(err)
++			}
++			if err := verifyLiftBuffer(c, want); err != nil || receiveWindow(want, k) != k<<10 {
++				t.Fatal(k, maximum, err)
++			}
++		}
++	}
++	if err := setWindowSize(c, 32<<20, 3200); err != nil {
++		t.Fatal(err)
++	}
++	if err := verifyLiftBuffer(c, 32<<20); err != nil || receiveWindow(32<<20, 3200) != 24<<20 {
++		t.Fatal("recovery", err)
++	}
++}

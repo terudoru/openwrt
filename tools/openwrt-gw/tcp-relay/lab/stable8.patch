@@ -1,0 +1,136 @@
+--- a/main.go
++++ b/main.go
+@@ -1012,0 +1013,86 @@
++// A producer that rarely fills its receive window can start sending
++// much faster than the path can drain when it becomes busy again.
++type stableWindow struct {
++	last   [4]map[int]uint64 // kbit/s
++	count  int
++	limits map[int]int
++	start  map[int]uint64
++}
++
++func (s *stableWindow) adjust(rates map[int]uint64, common int, rate uint64) bool {
++	if s.limits != nil {
++		changed := false
++		for p, base := range s.start {
++			if rates[p]*10 > base*11 && s.limits[p] < 3200 {
++				s.limits[p] = min(s.limits[p]+128, 3200)
++				changed = true
++			}
++		}
++		return changed
++	}
++	s.last[s.count%len(s.last)] = rates
++	s.count++
++	if s.count < len(s.last) || common != 3200 || rate >= 8500000 {
++		return false
++	}
++	stable := make(map[int]uint64)
++	var high uint64
++	for p, n := range rates {
++		high = max(high, n)
++		lo, hi := n, n
++		for _, sample := range s.last {
++			lo, hi = min(lo, sample[p]), max(hi, sample[p])
++		}
++		if lo >= 200000 && hi < 800000 && hi*100 <= lo*102 {
++			stable[p] = hi
++		}
++	}
++	if high < 1200000 || len(stable) < 2 {
++		return false
++	}
++	s.start, s.limits = stable, make(map[int]int)
++	for p := range rates {
++		s.limits[p] = 3200
++		if hi, ok := stable[p]; ok {
++			// Keep at least 20 ms of observed throughput and 1 MiB.
++			s.limits[p] = max(1024, int((hi*20+8191)/8192))
++		}
++	}
++	return true
++}
++
++func (w *liftWindow) stableSockets(delta map[*net.TCPConn]uint64, us, total uint64, changed bool) (int, int) {
++	rates := make(map[int]uint64, 8)
++	for c, n := range delta {
++		rates[c.RemoteAddr().(*net.TCPAddr).Port] = n * 8000 / us
++	}
++	if len(rates) != 8 {
++		log.Fatal("expected eight distinct VM peers")
++	}
++	base := w.current
++	if changed {
++		base = 0 // wait for one full sample at the common ceiling
++	}
++	write := w.stable.adjust(rates, base, total*8000/us)
++	peak, writes := 0, 0
++	var levels strings.Builder
++	for c := range delta {
++		port := c.RemoteAddr().(*net.TCPAddr).Port
++		kib := w.stable.limits[port]
++		if kib < 3200 {
++			peak = max(peak, kib)
++		}
++		if write {
++			if err := setWindowSize(c, flightBuffer(kib)<<10, kib); err != nil {
++				log.Fatal(err)
++			}
++			writes++
++			fmt.Fprintf(&levels, " %d:%d", port, kib)
++		}
++	}
++	if write {
++		fmt.Printf("ACTIVE_OFFSET %d%s\n", w.checks, levels.String())
++	}
++	return peak, writes
++}
++
+@@ -1106,0 +1193,3 @@
++	if *active8 == 8 && w.initial == 896 {
++		size, writes = w.stableSockets(delta, us, total, changed)
++	}
+@@ -1125,0 +1215 @@
++	stable  stableWindow
+@@ -1708 +1798 @@
+-		if (*active8 < 0 || *active8 > 7) || *coast8 != 1 {
++		if (*active8 < 0 || *active8 > 8) || *coast8 != 1 {
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,35 @@
++
++func TestStableWindow(t *testing.T) {
++	var s stableWindow
++	tick := func(a, b uint64, common int, total uint64, want bool) {
++		t.Helper()
++		if s.adjust(map[int]uint64{1: a, 2: b, 3: 1500000}, common, total) != want {
++			t.Fatalf("unexpected adjustment %+v", s)
++		}
++	}
++	for i := 0; i < 3; i++ {
++		tick(400000, 600000, 3200, 8000000, false)
++	}
++	tick(408001, 600000, 3200, 8000000, false)
++	tick(400000, 600000, 3200, 8000000, false)
++	tick(400000, 600000, 3200, 8000000, false)
++	tick(400000, 600000, 3200, 8000000, false)
++	tick(400000, 600000, 3199, 8000000, false)
++	tick(400000, 600000, 3200, 8500000, false)
++	tick(408000, 600000, 3200, 8000000, true)
++	if s.limits[1] != 1024 || s.limits[2] != 1465 || s.limits[3] != 3200 {
++		t.Fatal(s.limits)
++	}
++	tick(448800, 660000, 3200, 8000000, false)
++	tick(448801, 660000, 3200, 8000000, true)
++	if s.limits[1] != 1152 || s.limits[2] != 1465 {
++		t.Fatal(s.limits)
++	}
++	for i := 0; i < 16; i++ {
++		tick(1000000, 1000000, 3200, 8000000, true)
++	}
++	tick(1000000, 1000000, 3200, 8000000, false)
++	if s.limits[1] != 3200 || s.limits[2] != 3200 {
++		t.Fatal(s.limits)
++	}
++}

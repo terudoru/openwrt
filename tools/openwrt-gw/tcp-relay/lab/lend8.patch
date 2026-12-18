@@ -1,0 +1,182 @@
+--- a/main.go
++++ b/main.go
+@@ -896,0 +897,84 @@
++// For the first two samples only, transfer the same number of KiB
++// for each slow/fast pair. Hold the offsets relative to the moving
++// group window until recovery or six intervals, whichever comes first.
++func (w *liftWindow) lend(delta map[int]uint64, us uint64) bool {
++	if w.lentAt != 0 {
++		if w.lent == nil {
++			return false
++		}
++		for port, n := range delta {
++			if w.checks-w.lentAt >= 6 || n == 0 || (w.lent[port] < 0 && n*8 >= 900*us) {
++				w.lent = nil
++				return true
++			}
++		}
++		return false
++	}
++	if w.checks > 2 || len(delta) != 8 || us == 0 {
++		return false
++	}
++	slow, fast := 0, 0
++	var total uint64
++	for _, n := range delta {
++		if n == 0 {
++			return false
++		}
++		total += n
++		if n*8 < 800*us {
++			slow++
++		} else if n*8 >= 1050*us {
++			fast++
++		}
++	}
++	if slow == 0 || fast == 0 || total*8 >= 8900*us {
++		return false
++	}
++	step := min(384/fast, 192/slow)
++	w.lentAt = w.checks
++	w.lent = make(map[int]int, 8)
++	for port, n := range delta {
++		if n*8 < 800*us {
++			w.lent[port] = -step * fast
++		} else if n*8 >= 1050*us {
++			w.lent[port] = step * slow
++		}
++	}
++	return true
++}
++
++func (w *liftWindow) applyLend(delta map[*net.TCPConn]uint64, us uint64, changed bool) (int, int) {
++	if w.lent == nil && (w.lentAt > 0 || w.checks > 2) {
++		return 0, 0
++	}
++	amounts := make(map[int]uint64, 8)
++	for c, n := range delta {
++		amounts[c.RemoteAddr().(*net.TCPAddr).Port] = n
++	}
++	if len(amounts) != 8 {
++		log.Fatal("expected eight distinct VM peers")
++	}
++	transition := w.lend(amounts, us)
++	// A common update overwrites all offsets and already restores an expired loan.
++	write := (changed && w.lent != nil) || (!changed && transition)
++	var targets strings.Builder
++	peak := 0
++	for c := range delta {
++		port := c.RemoteAddr().(*net.TCPAddr).Port
++		kib := w.current + w.lent[port]
++		if w.lent != nil {
++			peak = max(peak, kib)
++		}
++		if write {
++			if err := setWindowSize(c, flightBuffer(kib)<<10, kib); err != nil {
++				log.Fatal(err)
++			}
++			fmt.Fprintf(&targets, " %d:%d", port, kib)
++		}
++	}
++	if write {
++		fmt.Printf("ACTIVE_OFFSET %d%s\n", w.checks, targets.String())
++		return peak, 8
++	}
++	return peak, 0
++}
++
+@@ -990,0 +1075,3 @@
++	if *active8 == 13 && w.initial == 896 {
++		size, writes = w.applyLend(delta, us, changed)
++	}
+@@ -1008,0 +1096,2 @@
++	lentAt  int
++	lent    map[int]int
+@@ -1583 +1672 @@
+-	if (*active8 >= 5 && !*family8) || (*family8 && !familyGapOK(*active8, *startGap)) {
++	if *family8 {
+@@ -1587 +1676 @@
+-		if (*active8 < 0 || *active8 > 6) || *coast8 != 1 {
++		if (*active8 != 0 && *active8 != 13) || *coast8 != 1 {
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,79 @@
++
++func TestLendWindow(t *testing.T) {
++	const us = 250000
++	const unit = us / 8
++	for slow := 1; slow < 8; slow++ {
++		for fast := 1; fast <= 8-slow; fast++ {
++			d := make(map[int]uint64)
++			for i := 0; i < 8; i++ {
++				switch {
++				case i < slow:
++					d[i] = 799 * unit
++				case i < slow+fast:
++					d[i] = 1050 * unit
++				default:
++					d[i] = 800 * unit
++				}
++			}
++			w := liftWindow{checks: 2}
++			if !w.lend(d, us) {
++				t.Fatal("missed early imbalance")
++			}
++			sum := 0
++			for i := range d {
++				k := w.lent[i]
++				if k < -384 || k > 192 || (k < 0) != (i < slow) || (k > 0) != (i >= slow && i < slow+fast) {
++					t.Fatalf("invalid offsets %v", w.lent)
++				}
++				sum += k
++			}
++			if sum != 0 {
++				t.Fatal("changed group budget")
++			}
++			for w.checks = 3; w.checks < 8; w.checks++ {
++				if w.lend(d, us) || w.lent == nil {
++					t.Fatal("premature expiry")
++				}
++			}
++			if !w.lend(d, us) || w.lent != nil || w.lend(d, us) {
++				t.Fatal("expected one expiry")
++			}
++		}
++	}
++	d := map[int]uint64{0: 500 * unit, 1: 1200 * unit, 2: 1200 * unit, 3: 1200 * unit,
++		4: 1200 * unit, 5: 1200 * unit, 6: 1200 * unit, 7: 1200 * unit}
++	w := liftWindow{checks: 1}
++	if w.lend(d, us) {
++		t.Fatal("started at 8900 Mbps")
++	}
++	d[0]--
++	if !w.lend(d, us) || w.lent[0] != -378 || w.lent[1] != 54 {
++		t.Fatal("missed threshold")
++	}
++	w.checks++
++	d[0] = 900 * unit
++	if !w.lend(d, us) || w.lent != nil {
++		t.Fatal("missed recovery")
++	}
++	d[0] = 400 * unit
++	if w.lend(d, us) {
++		t.Fatal("lent twice")
++	}
++	w = liftWindow{checks: 3}
++	if w.lend(d, us) {
++		t.Fatal("late loan")
++	}
++	w.checks = 1
++	d[0] = 0
++	if w.lend(d, us) {
++		t.Fatal("idle sender")
++	}
++	d[0] = 400 * unit
++	if !w.lend(d, us) {
++		t.Fatal("missed loan")
++	}
++	d[2] = 0
++	if !w.lend(d, us) || w.lent != nil {
++		t.Fatal("missed idle sender")
++	}
++}

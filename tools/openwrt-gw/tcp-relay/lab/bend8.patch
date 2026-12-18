@@ -1,0 +1,63 @@
+--- a/main.go
++++ b/main.go
+@@ -744,0 +745,17 @@
++var bend8 = flag.Int("lab-bend8", -1, "duplex opening: 0 standard, 1 interpolate both transitions, 2 only around 32 MiB")
++
++// Join the standard curve at 16, 24 and 40 MiB. Grant a little more
++// window before 16 MiB, then ease the transition to the slower ramp.
++// Do not change the handoff deadline or the subsequent lift decisions.
++func bendCredit(mode, target int, total uint64, us int64) int {
++	if mode > 0 && us < 240000 {
++		switch {
++		case mode == 1 && total < 16<<20:
++			return 896 + int(total/(64<<10))
++		case total >= 24<<20 && total < 40<<20:
++			return 1408 + int((total-(24<<20))*9/(512<<10))
++		}
++	}
++	return target
++}
++
+@@ -775,0 +793 @@
++		next = bendCredit(*bend8, next, total, us)
+@@ -1617,0 +1636,8 @@
++	if *bend8 != -1 {
++		regular := *frontGap == -1 && (*bend8 == 0 || *bend8 == 1)
++		fast := (*frontGap == 1000 && *bend8 == 0) || (*frontGap == 500 && *bend8 == 2)
++		if (!regular && !fast) || *pick8 != 2 || *frontTimer != -1 {
++			log.Fatal("invalid duplex opening interpolation")
++		}
++		fmt.Printf("BEND8 %d\n", *bend8)
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -1152,0 +1153,29 @@
++
++func TestBendCredit(t *testing.T) {
++	for _, tc := range []struct {
++		total uint64
++		want  int
++	}{
++		{0, 896}, {64<<10 - 1, 896}, {64 << 10, 897}, {8 << 20, 1024},
++		{16<<20 - 1, 1151}, {16 << 20, 1152}, {24<<20 - 1, 1407},
++		{24 << 20, 1408}, {32 << 20, 1552}, {40<<20 - 1, 1695},
++		{40 << 20, 1696}, {64 << 20, 1792}, {160 << 20, 2176},
++	} {
++		standard := min(2176, taperWindow(32, 256, 239999, tc.total))
++		if got := bendCredit(1, standard, tc.total, 239999); got != tc.want {
++			t.Fatalf("%d bytes: got %d, want %d", tc.total, got, tc.want)
++		}
++		want := tc.want
++		if tc.total < 16<<20 {
++			want = standard
++		}
++		if bendCredit(2, standard, tc.total, 239999) != want || bendCredit(0, standard, tc.total, 239999) != standard {
++			t.Fatal("incorrect late-only or standard interpolation")
++		}
++		for mode := 0; mode <= 2; mode++ {
++			if bendCredit(mode, 2176, tc.total, 240000) != 2176 {
++				t.Fatal("must restore the normal target at handoff")
++			}
++		}
++	}
++}

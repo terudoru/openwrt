@@ -1,0 +1,53 @@
+--- a/net/ipv4/tcp_bbr.c
++++ b/net/ipv4/tcp_bbr.c
+@@ -474,0 +475,47 @@
++/* Isolated VM only. Compare the same delay signal in both arms.
++ * Count gain decisions, not packets, lost bytes or probe cycles.
++ */
++static bool lab_delay_guard __read_mostly;
++module_param_named(lab_delay_guard, lab_delay_guard, bool, 0600);
++static DEFINE_PER_CPU(unsigned long, lab_up_total);
++static DEFINE_PER_CPU(unsigned long, lab_up_delayed);
++static DEFINE_PER_CPU(unsigned long, lab_up_held);
++
++static int lab_read_delay(char *buf, const struct kernel_param *kp)
++{
++	unsigned long total = 0, delayed = 0, held = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		total += READ_ONCE(per_cpu(lab_up_total, cpu));
++		delayed += READ_ONCE(per_cpu(lab_up_delayed, cpu));
++		held += READ_ONCE(per_cpu(lab_up_held, cpu));
++	}
++	return scnprintf(buf, PAGE_SIZE, "%lu %lu %lu\n", total, delayed, held);
++}
++
++static const struct kernel_param_ops lab_delay_ops = { .get = lab_read_delay };
++module_param_cb(lab_delay_stats, &lab_delay_ops, NULL, 0400);
++
++static u32 lab_delay_gain(struct sock *sk, u32 phase)
++{
++	const struct bbr *bbr = inet_csk_ca(sk);
++	u32 srtt_us;
++
++	if (phase == BBR_BW_PROBE_UP && inet_csk(sk)->icsk_ca_ops == &lab_m[1]) {
++		this_cpu_inc(lab_up_total);
++		srtt_us = tcp_sk(sk)->srtt_us >> 3;
++		/* Suppress just the extra pacing gain while RTT is elevated.
++		 * The bandwidth estimate, cwnd and other phases are unchanged.
++		 */
++		if (srtt_us > bbr->min_rtt_us && srtt_us - bbr->min_rtt_us >= 750) {
++			this_cpu_inc(lab_up_delayed);
++			if (READ_ONCE(lab_delay_guard)) {
++				this_cpu_inc(lab_up_held);
++				return BBR_UNIT;
++			}
++		}
++	}
++	return bbr_pacing_gain[phase];
++}
++
+@@ -1001 +1048 @@
+-		bbr->pacing_gain = bbr_pacing_gain[bbr->cycle_idx];
++		bbr->pacing_gain = lab_delay_gain(sk, bbr->cycle_idx);

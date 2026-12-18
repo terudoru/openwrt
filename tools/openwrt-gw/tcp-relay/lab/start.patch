@@ -1,0 +1,59 @@
+--- a/main.go
++++ b/main.go
+@@ -262,0 +263,25 @@
++var startGap = flag.Int("lab-start-us", 0, "minimum nominal interval between WAN dials in microseconds")
++
++// Limit the requested delay even if more than 16 connections arrive at once.
++// Never hold the lock while sleeping or opening a socket.
++type dialSchedule struct {
++	mu   sync.Mutex
++	next time.Time
++}
++
++func (s *dialSchedule) reserve(now time.Time, step time.Duration) time.Time {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	slot := s.next
++	if slot.Before(now) {
++		slot = now
++	}
++	if limit := now.Add(30 * time.Millisecond); slot.After(limit) {
++		return limit
++	}
++	s.next = slot.Add(step)
++	return slot
++}
++
++var starts dialSchedule
++
+@@ -263,0 +289,4 @@
++	if *startGap > 0 {
++		slot := starts.reserve(time.Now(), time.Duration(*startGap)*time.Microsecond)
++		time.Sleep(time.Until(slot))
++	}
+@@ -290,0 +320,3 @@
++	if *startGap < 0 || *startGap > 2000 {
++		log.Fatal("-lab-start-us must be in 0..2000")
++	}
+@@ -315 +347 @@
+-	log.Printf("listening on %s (max %d connections)", listener.Addr(), *maxConns)
++	log.Printf("listening on %s (max %d connections) lab-start-us=%d", listener.Addr(), *maxConns, *startGap)
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,16 @@
++
++func TestDialSchedule(t *testing.T) {
++	var s dialSchedule
++	now := time.Unix(1, 0)
++	step := 2 * time.Millisecond
++	for n := 0; n < 64; n++ {
++		want := time.Duration(min(n, 15)) * step
++		if got := s.reserve(now, step).Sub(now); got != want {
++			t.Fatalf("dial %d delayed by %v, want %v", n, got, want)
++		}
++	}
++	later := now.Add(time.Second)
++	if !s.reserve(later, step).Equal(later) {
++		t.Fatal("idle dial delayed")
++	}
++}

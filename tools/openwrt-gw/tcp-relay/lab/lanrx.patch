@@ -1,0 +1,66 @@
+--- a/main.go
++++ b/main.go
+@@ -173,0 +174,16 @@
++// The warm-up uses -1. Observe both measured arms, including the unmodified one.
++var lanRXKiB = flag.Int("lab-lan-rx-kib", -1, "LAN receive buffer in KiB (0 for autotuning)")
++
++func lanReceiveBuffer(c *net.TCPConn) (int, error) {
++	raw, err := c.SyscallConn()
++	if err != nil {
++		return 0, err
++	}
++	var size int
++	var inner error
++	err = raw.Control(func(fd uintptr) {
++		size, inner = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF)
++	})
++	return size, errors.Join(err, inner)
++}
++
+@@ -174,0 +191,14 @@
++	if *lanRXKiB >= 0 {
++		size, err := lanReceiveBuffer(client)
++		if err != nil {
++			return err
++		}
++		n, err := received(client)
++		if err != nil {
++			return err
++		}
++		if _, err := fmt.Printf("LANSOCK %d %d %d %d\n",
++			upstream.RemoteAddr().(*net.TCPAddr).Port, *lanRXKiB, size, n); err != nil {
++			return err
++		}
++	}
+@@ -197,0 +228,5 @@
++	if *lanRXKiB > 0 {
++		if err := setWindowSize(client, *lanRXKiB<<10, 768); err != nil {
++			return err
++		}
++	}
+@@ -659,0 +695,3 @@
++	if *lanRXKiB != -1 && (*liftKiB != 3200 || *lanCC != "bbr" || (*lanRXKiB != 0 && *lanRXKiB != 1024 && *lanRXKiB != 3840)) {
++		log.Fatal("invalid LAN receive experiment")
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -410,0 +411,19 @@
++
++func TestLANReceiveBuffer(t *testing.T) {
++	client, relaySide := tcpPair(t)
++	before, err := lanReceiveBuffer(client)
++	if err != nil || before <= 0 {
++		t.Fatal(before, err)
++	}
++	for _, want := range []int{1 << 20, 3840 << 10} {
++		if err := setWindowSize(relaySide, want, 768); err != nil {
++			t.Fatal(err)
++		}
++		if size, err := lanReceiveBuffer(relaySide); err != nil || size != want || receiveWindow(size, 768) != 768<<10 {
++			t.Fatal(size, err)
++		}
++	}
++	if after, err := lanReceiveBuffer(client); err != nil || after != before {
++		t.Fatal("peer changed", before, after, err)
++	}
++}

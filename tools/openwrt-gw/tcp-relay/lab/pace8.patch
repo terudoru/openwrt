@@ -1,0 +1,63 @@
+--- a/main.go
++++ b/main.go
+@@ -724,0 +725,15 @@
++// Use elapsed time from the first 4 MiB sample, so a delivery burst
++// cannot immediately enlarge all eight receive windows. Keep the deadline.
++func (w *liftWindow) timedOpening(us int64, total uint64) int {
++	if us >= 240000 {
++		return 2240
++	}
++	if w.gateUS == 0 {
++		if total >= 4<<20 {
++			w.gateUS = us
++		}
++		return 896
++	}
++	return 896 + int(min(us-w.gateUS, 128000)*(2240-896)/128000)
++}
++
+@@ -747 +762,3 @@
+-		if *tailRatio != 0 {
++		if *coast8 == 4 {
++			next = w.timedOpening(us, total)
++		} else if *tailRatio != 0 {
+@@ -782 +799 @@
+-var coast8 = flag.Int("lab-coast8", -1, "duplex receive window hold near line rate (0 off, 1 on)")
++var coast8 = flag.Int("lab-coast8", -1, "duplex opening with 9100 Mbit/s hold (1 byte credit, 4 timed)")
+@@ -784,0 +802 @@
++	gateUS  int64
+@@ -810 +828 @@
+-	if duplex && *coast8 == 1 {
++	if duplex && *coast8 > 0 {
+@@ -1327 +1345 @@
+-		if (*coast8 != 0 && *coast8 != 1) || *liftKiB != 3200 || *flight8 != 2 || *rebound != 2 ||
++		if (*coast8 != 1 && *coast8 != 4) || *liftKiB != 3200 || *flight8 != 2 || *rebound != 2 ||
+--- a/main_test.go
++++ b/main_test.go
+@@ -47,0 +48,26 @@
++	}
++	*coast8 = 4
++	w = liftWindow{initial: 896, current: 2240}
++	check(9100, 2240, 2)
++	check(8999, 2240, 1)
++	check(8999, 2272, 0)
++	for _, sample := range []struct {
++		us    int64
++		total uint64
++		want  int
++	}{
++		{2000, 4<<20 - 1, 896},
++		{40000, 4 << 20, 896},
++		{42000, 32 << 20, 917},
++		{104000, 64 << 20, 1568},
++		{167999, 160 << 20, 2239},
++		{168000, 160 << 20, 2240},
++		{238000, 180 << 20, 2240},
++	} {
++		if got := w.timedOpening(sample.us, sample.total); got != sample.want {
++			t.Fatalf("timed opening at %d us got %d want %d", sample.us, got, sample.want)
++		}
++	}
++	w = liftWindow{}
++	if w.timedOpening(239999, 2<<20) != 896 || w.timedOpening(240000, 2<<20) != 2240 {
++		t.Fatal("missing deadline on a slow group")

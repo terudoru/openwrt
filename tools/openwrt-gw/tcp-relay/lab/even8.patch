@@ -1,0 +1,70 @@
+--- a/main.go
++++ b/main.go
+@@ -803,0 +804,8 @@
++var even8 = flag.Int("lab-even8", -1, "defer an extra receive window step when all eight downloads are fast")
++
++// Run after the normal coast check. If any stream slows down, the
++// ordinary recovery rules apply immediately on the next sample.
++func keepEvenWindow(kib int, us, total, low uint64) bool {
++	return kib >= 2272 && kib < 2432 && total*8 >= 8900*us && low*8 >= 1060*us
++}
++
+@@ -824,0 +833,7 @@
++		if *even8 >= 0 && keepEvenWindow(w.current, us, total, low) {
++			fmt.Printf("EVEN_HOLD %d %d\n", w.checks, *even8)
++			if *even8 == 1 {
++				w.even, w.pending = false, false
++				return w.current
++			}
++		}
+@@ -1428,0 +1444,7 @@
++	}
++
++	if *even8 < -1 || *even8 > 1 || (*even8 >= 0 && *fdWarm != 1) {
++		log.Fatal("invalid even download comparison")
++	}
++	if *even8 >= 0 {
++		fmt.Printf("EVEN8 %d\n", *even8)
+--- a/main_test.go
++++ b/main_test.go
+@@ -992,0 +993,40 @@
++
++func TestEvenWindow(t *testing.T) {
++	policy, guard, hold, cruise, flight := *even8, *guard8, *coast8, *cruiseMbps, *flight8
++	defer func() { *even8, *guard8, *coast8, *cruiseMbps, *flight8 = policy, guard, hold, cruise, flight }()
++	*even8, *guard8, *coast8, *cruiseMbps, *flight8 = 1, 0, 1, 9250, 2
++	const us = 250000
++	for _, tc := range []struct {
++		kib, total, low int
++		keep            bool
++	}{
++		{2240, 8900, 1060, false}, {2272, 8899, 1060, false},
++		{2272, 8900, 1059, false}, {2272, 8900, 1060, true},
++		{2400, 9000, 1100, true}, {2432, 9000, 1100, false},
++	} {
++		if keepEvenWindow(tc.kib, us, uint64(tc.total)*31250, uint64(tc.low)*31250) != tc.keep {
++			t.Fatalf("threshold mismatch %+v", tc)
++		}
++	}
++	w := liftWindow{initial: 896, current: 2240}
++	check := func(total, low uint64, want int) {
++		w.checks++
++		w.current = w.next(3200, us, total*31250, low*31250, 1200*31250)
++		if w.current != want {
++			t.Fatalf("sample %d got %d want %d", w.checks, w.current, want)
++		}
++	}
++	check(8900, 1060, 2272)
++	check(8900, 1060, 2272)
++	check(8899, 1060, 2304)
++	check(9000, 1059, 2336)
++	check(9100, 1100, 2336)
++	check(8900, 1059, 2336)
++	check(8900, 1060, 2336)
++	check(8900, 1059, 2368)
++	*even8 = 0
++	check(9000, 1100, 2400)
++	*even8 = 1
++	w.initial = 1536
++	check(9000, 1100, 2400)
++}

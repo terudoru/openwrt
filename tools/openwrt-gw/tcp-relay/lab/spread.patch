@@ -1,0 +1,86 @@
+--- a/main.go
++++ b/main.go
+@@ -188,0 +189,49 @@
++// The first MiB always passes immediately. With eight downloads already
++// active, reserve one restart time for the rest of this upload. No rate
++// limit, no benchmark clock, and no sleeping while holding either lock.
++var spreadMS = flag.Int("lab-spread-ms", -1, "one-time bulk upload restart spacing")
++var spreadSlots restartSlots
++
++type restartSlots struct {
++	mu   sync.Mutex
++	seq  int
++	next int64
++}
++
++func (s *restartSlots) reserve(now, start int64, downloads, ms int) int64 {
++	if downloads < 8 || ms == 0 || now-start >= 250000 || s.next-now > 112000 {
++		return now
++	}
++	due := max(now, s.next)
++	s.next = due + int64(ms)*1000
++	return due
++}
++
++func spreadUpload(dst, src *net.TCPConn) error {
++	start := monoUS()
++	n, err := io.CopyN(dst, src, 1<<20)
++	if err == io.EOF {
++		return nil
++	}
++	if err != nil {
++		return err
++	}
++	downloads.mu.Lock()
++	count := len(downloads.members)
++	downloads.mu.Unlock()
++	s := &spreadSlots
++	s.mu.Lock()
++	s.seq++
++	seq := s.seq
++	ready := monoUS()
++	due := s.reserve(ready, start, count, *spreadMS)
++	s.mu.Unlock()
++	for now := monoUS(); now < due; now = monoUS() {
++		time.Sleep(time.Duration(due-now) * time.Microsecond)
++	}
++	fmt.Printf("SLOT %d %d %d %d %d %d %d %d\n", dst.RemoteAddr().(*net.TCPAddr).Port,
++		seq, n, count, start, ready, due, monoUS())
++	_, err = io.Copy(dst, src)
++	return err
++}
++
+@@ -206,0 +256,2 @@
++		} else if *spreadMS >= 0 && src == client {
++			err = spreadUpload(dst, src)
+@@ -851,0 +903,6 @@
++	if *spreadMS != -1 {
++		if *sampleEpoch == 0 || *wanLowat != 256<<10 || (*spreadMS != 0 && *spreadMS != 8 && *spreadMS != 16) {
++			log.Fatal("invalid bulk restart spacing")
++		}
++		fmt.Printf("SPREAD %d\n", *spreadMS)
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -13,0 +14,21 @@
++func TestRestartSlots(t *testing.T) {
++	var s restartSlots
++	check := func(now int64, active, gap int, want int64) {
++		t.Helper()
++		if got := s.reserve(now, 0, active, gap); got != want {
++			t.Fatalf("at %d with %d downloads gap %d: got %d want %d", now, active, gap, got, want)
++		}
++	}
++	check(90000, 8, 0, 90000)
++	check(90000, 7, 16, 90000)
++	for i := int64(0); i < 8; i++ {
++		check(90000, 8, 16, 90000+i*16000)
++	}
++	check(90001, 8, 16, 90001) // bounded even if a ninth upload appears
++	check(200000, 0, 16, 200000)
++	check(200000, 8, 16, 218000)
++	check(249999, 9, 8, 249999)
++	check(250000, 8, 8, 250000)
++	check(300000, 8, 8, 300000)
++}
++

@@ -1,0 +1,98 @@
+--- a/main.go
++++ b/main.go
+@@ -714,0 +715,2 @@
++var rebound = flag.Int("lab-rebound", 0, "0: reference, 1: recover any group, 2: download-only, 3: also allow slower members")
++
+@@ -715,0 +718,2 @@
++	recent  int
++	dip     bool
+@@ -730,0 +735,22 @@
++	// A recent peak and two slow samples distinguish a sudden group-wide
++	// drop from startup. Use the measured rate to size one larger step.
++	if *rebound == 1 || (*rebound >= 2 && w.initial == 1536) {
++		if total*8 >= 9000*us {
++			w.recent = 4
++		} else if w.recent > 0 {
++			w.recent--
++		}
++		minMbps := uint64(500)
++		if *rebound == 3 {
++			minMbps = 350
++		}
++		dip := w.recent > 0 && total*8 >= 6000*us && total*8 < 8500*us &&
++			low*8 >= minMbps*us && high*8 < 1150*us
++		if w.dip && dip && w.current < limit {
++			w.recent, w.dip, w.even, w.pending = 0, false, false, false
++			target := int(uint64(w.current) * 9100 * us / (total * 8))
++			target = (target + 31) &^ 31
++			return min(max(target, w.current+128), w.current+512, limit)
++		}
++		w.dip = dip
++	}
+@@ -1129,0 +1156,4 @@
++		fmt.Printf("REBOUND %d\n", *rebound)
++	}
++	if *rebound != 0 && (*rebound < 0 || *rebound > 3 || *flight8 != 2 || *tailRatio == 0) {
++		log.Fatal("invalid rapid recovery settings")
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,59 @@
++
++func TestRebound(t *testing.T) {
++	old, policy := *rebound, *flight8
++	defer func() { *rebound, *flight8 = old, policy }()
++	*flight8 = 2
++	for _, initial := range []int{896, 1536} {
++		w := liftWindow{initial: initial, current: 2432}
++		check := func(total, slow, fast uint64, want int) {
++			t.Helper()
++			w.current = w.next(3200, 250000, 31250*total, 31250*slow, 31250*fast)
++			if w.current != want {
++				t.Fatalf("initial=%d total=%d got %d, want %d", initial, total, w.current, want)
++			}
++		}
++		*rebound = 0
++		check(9300, 1100, 1200, 2432)
++		check(7500, 900, 980, 2432)
++		check(7500, 900, 980, 2560)
++		*rebound = 1
++		check(9300, 1100, 1200, 2560)
++		check(7500, 900, 980, 2560)
++		check(7500, 499, 1100, 2560)
++		check(7500, 900, 980, 2560)
++		check(7500, 900, 980, 2688)
++		check(9300, 1100, 1200, 2688)
++		check(8000, 900, 1050, 2688)
++		check(8000, 900, 1050, 3072)
++		check(9300, 1100, 1200, 3072)
++		check(7000, 800, 950, 3072)
++		check(7000, 800, 950, 3200)
++		w = liftWindow{initial: initial, current: 2432}
++		check(9300, 1100, 1200, 2432)
++		check(6000, 500, 950, 2432)
++		check(6000, 500, 950, 2944)
++		check(6000, 500, 950, 2944)
++		check(6000, 500, 950, 3072)
++		*rebound = 2
++		w = liftWindow{initial: initial, current: 2432}
++		check(9300, 1100, 1200, 2432)
++		check(7500, 900, 980, 2432)
++		if initial == 1536 {
++			check(7500, 900, 980, 2944)
++		} else {
++			check(7500, 900, 980, 2560)
++		}
++		for _, mode := range []int{2, 3} {
++			*rebound = mode
++			w = liftWindow{initial: initial, current: 2432}
++			check(9300, 550, 1280, 2432)
++			check(7400, 349, 1040, 2432)
++			check(7400, 350, 1040, 2432)
++			want := 2432
++			if initial == 1536 && mode == 3 {
++				want = 2944
++			}
++			check(7400, 425, 1040, want)
++		}
++	}
++}

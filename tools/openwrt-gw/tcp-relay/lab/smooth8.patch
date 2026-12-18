@@ -1,0 +1,69 @@
+--- a/main.go
++++ b/main.go
+@@ -725 +725,12 @@
+-func (s *downloadSet) opening(w *liftWindow, start time.Time, tick, writes int) {
++var smooth8 = flag.Int("lab-smooth8", -1, "duplex opening window step in KiB per tick (0 unchanged)")
++
++// Spread a burst of newly earned receive credit over subsequent samples.
++// Keep the original target at handover. Never delay or pace a write.
++func smoothCredit(current, target, step int, us int64) int {
++	if step <= 0 || us >= 240000 {
++		return target
++	}
++	return min(target, current+step)
++}
++
++func (s *downloadSet) opening(w *liftWindow, start time.Time, tick, writes int) {
+@@ -752,3 +763,4 @@
+-		if *settleKiB != 0 {
+-			next = min(next, *settleKiB)
+-		}
++		if *settleKiB != 0 {
++			next = min(next, *settleKiB)
++		}
++		next = smoothCredit(w.current, next, *smooth8, us)
+@@ -1431 +1443,10 @@
+-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
++	if *smooth8 != -1 {
++		standard := *settleKiB == 2240 && (*smooth8 == 0 || *smooth8 == 32 || *smooth8 == 48)
++		probe := *coast8 == 8 && *settleKiB == 2176 && *startGap == 1000 && (*smooth8 == 0 || *smooth8 == 64)
++		if (!standard && !probe) || *fdWarm != 1 || *openingMS != 2 {
++			log.Fatal("invalid opening credit comparison")
++		}
++		fmt.Printf("SMOOTH8 %d\n", *smooth8)
++	}
++
++	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+--- a/main_test.go
++++ b/main_test.go
+@@ -992,0 +993,30 @@
++
++func TestSmoothCredit(t *testing.T) {
++	for _, tc := range []struct {
++		target, step int
++		us           int64
++		want         int
++	}{
++		{1000, -1, 100000, 1000}, {1000, 0, 100000, 1000},
++		{896, 32, 2000, 896}, {927, 32, 4000, 927}, {928, 32, 4000, 928},
++		{944, 48, 4000, 944}, {945, 48, 4000, 944}, {2240, 48, 240000, 2240},
++		{929, 32, 4000, 928}, {2240, 32, 239999, 928}, {2240, 32, 240000, 2240},
++		{960, 64, 2000, 960}, {961, 64, 2000, 960}, {2176, 64, 239999, 960}, {2176, 64, 240000, 2176},
++	} {
++		if got := smoothCredit(896, tc.target, tc.step, tc.us); got != tc.want {
++			t.Fatalf("credit %+v got %d", tc, got)
++		}
++	}
++	first := smoothCredit(896, 970, 64, 2000)
++	if first != 960 || smoothCredit(first, 970, 64, 4000) != 970 {
++		t.Fatal("deferred probe credit was lost")
++	}
++
++	current := 896
++	for i, want := range []int{928, 960, 990, 990} {
++		current = smoothCredit(current, 990, 32, int64(i+1)*2000)
++		if current != want {
++			t.Fatalf("tick %d got %d want %d", i+1, current, want)
++		}
++	}
++}

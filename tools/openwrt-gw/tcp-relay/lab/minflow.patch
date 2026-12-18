@@ -1,0 +1,50 @@
+--- a/main.go
++++ b/main.go
+@@ -689,0 +690,11 @@
++var minFlow = flag.Int("lab-min-flow-kib", -1, "extra duplex receive credit from the slowest download")
++
++func minFlowWindow(base, step int, least uint64) int {
++	if step <= 0 || least <= 4<<20 {
++		return base
++	}
++	// Only grant credit earned by all eight. Stop at the usual handover.
++	extra := (least - 4<<20) / (uint64(step) << 10)
++	return min(2240, base+int(min(extra, 128)))
++}
++
+@@ -748,0 +760 @@
++			next = minFlowWindow(next, *minFlow, least)
+@@ -1332,0 +1345,6 @@
++	if *minFlow != -1 {
++		if (*minFlow != 0 && *minFlow != 64) || *coast8 != 1 {
++			log.Fatal("invalid minimum download credit")
++		}
++		fmt.Printf("MINFLOW %d\n", *minFlow)
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,24 @@
++
++func TestMinFlowWindow(t *testing.T) {
++	for _, tc := range []struct {
++		base, step int
++		least      uint64
++		want       int
++	}{
++		{1664, 64, 0, 1664},
++		{1664, 64, 4 << 20, 1664},
++		{1664, 64, 4<<20 + 65535, 1664},
++		{1664, 64, 4<<20 + 65536, 1665},
++		{1792, 64, 8 << 20, 1856},
++		{1930, 64, 12 << 20, 2058},
++		{1984, 64, 14 << 20, 2112},
++		{2176, 64, 16 << 20, 2240},
++		{2240, 64, 18 << 20, 2240},
++		{1930, 0, 12 << 20, 1930},
++		{1930, -1, 12 << 20, 1930},
++	} {
++		if got := minFlowWindow(tc.base, tc.step, tc.least); got != tc.want {
++			t.Fatalf("%+v got %d", tc, got)
++		}
++	}
++}

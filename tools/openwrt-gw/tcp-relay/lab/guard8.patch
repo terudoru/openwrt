@@ -1,0 +1,141 @@
+--- a/main.go
++++ b/main.go
+@@ -779,0 +780,2 @@
++var guard8 = flag.Int("lab-guard8", 0, "0: observe, 1: hold after disorder, 2: also restore recent window, 3: expand on slowdown")
++
+@@ -780,0 +783,5 @@
++	ofo     map[*net.TCPConn]uint32
++	changed int
++	good    int
++	age     int
++	hold    int
+@@ -797,0 +805,29 @@
++	// In duplex only, compare holding, restoring or growing after a burst.
++	// The counters come from the relay's sockets, not the simulated ISP.
++	if duplex && *guard8 != 0 {
++		if total*8 >= 9000*us {
++			w.good, w.age = w.current, 0
++		} else {
++			w.age++
++		}
++		if w.changed >= 4 && w.good != 0 && w.age <= 8 {
++			if *guard8 == 3 {
++				if total*8 < 8500*us && w.current < limit {
++					w.even, w.pending = false, false
++					return min(limit, w.current+512)
++				}
++			} else {
++				w.hold = 4
++				if *guard8 == 2 && w.current > w.good {
++					w.hold--
++					w.even, w.pending = false, false
++					return w.good
++				}
++			}
++		}
++		if w.hold > 0 {
++			w.hold--
++			w.even, w.pending = false, false
++			return w.current
++		}
++	}
+@@ -849,0 +886,5 @@
++	n, _, err := receiveSnapshot(c)
++	return n, err
++}
++
++func receiveSnapshot(c *net.TCPConn) (uint64, uint32, error) {
+@@ -852 +893 @@
+-		return 0, err
++		return 0, 0, err
+@@ -855 +896 @@
+-	var info [136]byte
++	var info [228]byte
+@@ -859 +900 @@
+-	return binary.NativeEndian.Uint64(info[128:]), errors.Join(err, inner)
++	return binary.NativeEndian.Uint64(info[128:]), binary.NativeEndian.Uint32(info[224:]), errors.Join(err, inner)
+@@ -872,0 +914,5 @@
++	if w.ofo == nil {
++		w.ofo = make(map[*net.TCPConn]uint32)
++	}
++	w.changed = 0
++	var counters strings.Builder
+@@ -874 +920,9 @@
+-		n, err := received(c)
++		n, outOfOrder, err := receiveSnapshot(c)
++		if outOfOrder < w.ofo[c] {
++			log.Fatal("out-of-order counter regressed")
++		}
++		if outOfOrder-w.ofo[c] >= 1024 {
++			w.changed++
++		}
++		w.ofo[c] = outOfOrder
++		fmt.Fprintf(&counters, " %d:%d", c.RemoteAddr().(*net.TCPAddr).Port, outOfOrder)
+@@ -883,0 +938,5 @@
++	seq := 0
++	if !w.last.IsZero() {
++		seq = w.checks + 1
++	}
++	fmt.Printf("ARRIVAL %d%s\n", seq, counters.String())
+@@ -1228,0 +1288,6 @@
++	if *guard8 < 0 || *guard8 > 3 || (*guard8 != 0 && (*inlet != 2048 || !*inletEarly)) {
++		log.Fatal("invalid duplex guard")
++	}
++	if *inletEarly {
++		fmt.Printf("GUARD8 %d\n", *guard8)
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,52 @@
++
++func TestGuard8(t *testing.T) {
++	policy, early, soft := *guard8, *earlyStep, *softStep
++	defer func() { *guard8, *earlyStep, *softStep = policy, early, soft }()
++	*earlyStep, *softStep = true, true
++	for _, mode := range []int{0, 1, 2, 3} {
++		*guard8 = mode
++		w := liftWindow{initial: 896, current: 2432}
++		check := func(rate uint64, changes, want int) {
++			t.Helper()
++			w.changed = changes
++			w.current = w.next(3200, 250000, rate*31250, 700*31250, 1300*31250)
++			if w.current != want {
++				t.Fatalf("policy %d got %d, want %d", mode, w.current, want)
++			}
++		}
++		check(7900, 4, 2560) // No prior 9 Gb/s sample.
++		check(9000, 0, 2560)
++		check(7900, 3, 2688)
++		if mode == 0 {
++			check(7900, 4, 2816)
++			continue
++		}
++		if mode == 3 {
++			check(8500, 4, 2688)
++			check(8499, 4, 3200)
++			check(7900, 4, 3200)
++			w = liftWindow{initial: 896, current: 3008}
++			check(9100, 0, 3008)
++			check(8000, 4, 3200)
++			w = liftWindow{initial: 1536, current: 2432}
++			check(9200, 0, 2432)
++			check(7900, 4, 2432)
++			continue
++		}
++		want := 2688
++		if mode == 2 {
++			want = 2560
++		}
++		check(7900, 4, want)
++		for i := 0; i < 3; i++ {
++			check(7900, 0, want)
++		}
++		check(7900, 0, want+128)
++		w.age = 8
++		check(7900, 4, want+256) // Stale peak.
++		w = liftWindow{initial: 1536, current: 2432}
++		check(9200, 0, 2432)
++		check(7900, 4, 2432)
++		check(7900, 4, 2560)
++	}
++}

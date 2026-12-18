@@ -1,0 +1,34 @@
+--- a/net/ipv4/tcp_bbr.c
++++ b/net/ipv4/tcp_bbr.c
+@@ -499,0 +500,24 @@
++/* Isolated WAN trial. Count only the additional decisions in [375,750)
++ * us. lab_delay_stats still measures the original >=750 us condition.
++ */
++static bool lab_earlyup_guard __read_mostly;
++module_param_named(lab_earlyup_guard, lab_earlyup_guard, bool, 0600);
++static DEFINE_PER_CPU(unsigned long, lab_earlyup_band);
++static DEFINE_PER_CPU(unsigned long, lab_earlyup_held);
++
++static int lab_read_earlyup(char *buf, const struct kernel_param *kp)
++{
++	unsigned long total = 0, band = 0, held = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		total += READ_ONCE(per_cpu(lab_up_total, cpu));
++		band += READ_ONCE(per_cpu(lab_earlyup_band, cpu));
++		held += READ_ONCE(per_cpu(lab_earlyup_held, cpu));
++	}
++	return scnprintf(buf, PAGE_SIZE, "%lu %lu %lu\n", total, band, held);
++}
++
++static const struct kernel_param_ops lab_earlyup_ops = { .get = lab_read_earlyup };
++module_param_cb(lab_earlyup_stats, &lab_earlyup_ops, NULL, 0400);
++
+@@ -516,0 +541,6 @@
++		} else if (srtt_us > bbr->min_rtt_us && srtt_us - bbr->min_rtt_us >= 375) {
++			this_cpu_inc(lab_earlyup_band);
++			if (READ_ONCE(lab_delay_guard) && READ_ONCE(lab_earlyup_guard)) {
++				this_cpu_inc(lab_earlyup_held);
++				return BBR_UNIT;
++			}

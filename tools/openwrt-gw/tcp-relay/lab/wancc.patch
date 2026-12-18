@@ -1,0 +1,49 @@
+--- a/main.go
++++ b/main.go
+@@ -103,2 +103,2 @@
+-// VM-only comparison. Changing congestion control on the LAN socket
+-// leaves the dialled WAN socket and both test endpoints untouched.
++// This VM comparison changes only the WAN socket before any data is relayed.
++var wanCC = flag.String("lab-wan-cc", "bbr", "congestion control toward the simulated server")
+@@ -107,1 +107,1 @@
+-func setLANCC(c *net.TCPConn, cc string) error {
++func setSocketCC(c *net.TCPConn, cc string) error {
+@@ -109,1 +109,1 @@
+-		return fmt.Errorf("invalid LAN congestion control %q", cc)
++		return fmt.Errorf("invalid congestion control %q", cc)
+@@ -179,1 +179,1 @@
+-	wan, err := readLeg(upstream, "bbr")
++	wan, err := readLeg(upstream, *wanCC)
+@@ -194,1 +194,4 @@
+-		if err := setLANCC(client, *lanCC); err != nil {
++		if err := setSocketCC(client, *lanCC); err != nil {
++			return err
++		}
++		if err := setSocketCC(upstream, *wanCC); err != nil {
+--- a/main_test.go
++++ b/main_test.go
+@@ -13,0 +14,15 @@
++func TestWANControl(t *testing.T) {
++	lan, wan := tcpPair(t)
++	defer lan.Close()
++	defer wan.Close()
++	if err := setSocketCC(wan, "cubic"); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := readLeg(wan, "cubic"); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := readLeg(lan, "bbr"); err != nil {
++		t.Fatal(err)
++	}
++}
++
+@@ -18,1 +33,1 @@
+-	if err := setLANCC(lan, "not-a-mode"); err == nil {
++	if err := setSocketCC(lan, "not-a-mode"); err == nil {
+@@ -21,1 +36,1 @@
+-	if err := setLANCC(lan, "cubic"); err != nil {
++	if err := setSocketCC(lan, "cubic"); err != nil {
+@@ -24,1 +39,1 @@
+-	if err := setLANCC(lan, "bbr"); err != nil {
++	if err := setSocketCC(lan, "bbr"); err != nil {

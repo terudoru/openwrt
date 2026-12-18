@@ -1,0 +1,16 @@
+--- a/main.go
++++ b/main.go
+@@ -550,0 +551 @@
++var openingMS = flag.Int("lab-opening-ms", 10, "VM receive window sampling interval in milliseconds")
+@@ -647 +648 @@
+-		w.timer = time.AfterFunc(10*time.Millisecond, func() { s.opening(w, start, tick+1, writes) })
++		w.timer = time.AfterFunc(time.Duration(*openingMS)*time.Millisecond, func() { s.opening(w, start, tick+1, writes) })
+@@ -804 +805 @@
+-			w.timer = time.AfterFunc(10*time.Millisecond, func() { s.opening(w, start, 1, 0) })
++			w.timer = time.AfterFunc(time.Duration(*openingMS)*time.Millisecond, func() { s.opening(w, start, 1, 0) })
+@@ -999,0 +1001,3 @@
++	if *openingMS != 2 && *openingMS != 5 && *openingMS != 10 {
++		log.Fatal("unsupported opening timer")
++	}
+@@ -1004,0 +1009 @@
++		fmt.Printf("CADENCE %d\n", *openingMS)

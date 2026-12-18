@@ -1,0 +1,25 @@
+--- a/main.go
++++ b/main.go
+@@ -809 +809 @@
+-	if duplex && *damp8 > 0 && w.ofoSum >= uint64(*damp8) && total*8 >= 9000*us {
++	if duplex && w.checks <= 6 && *damp8 > 0 && w.ofoSum >= uint64(*damp8) && total*8 >= 9000*us {
+@@ -1350 +1350 @@
+-		fmt.Printf("DAMP8 %d\n", *damp8)
++		fmt.Printf("DAMPSTART %d\n", *damp8)
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,14 @@
++
++func TestDampStart(t *testing.T) {
++	policy, cruise := *damp8, *cruiseMbps
++	defer func() { *damp8, *cruiseMbps = policy, cruise }()
++	*damp8, *cruiseMbps = 2048, 9250
++	w := liftWindow{initial: 896, current: 2432, ofoSum: 2048}
++	for i, want := range []int{2400, 2432} {
++		w.checks = 6 + i
++		w.current = w.next(3200, 250000, 9100*31250, 800*31250, 1250*31250)
++		if w.current != want {
++			t.Fatalf("sample %d got %d, want %d", w.checks, w.current, want)
++		}
++	}
++}

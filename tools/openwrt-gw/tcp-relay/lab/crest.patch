@@ -1,0 +1,51 @@
+--- a/main.go
++++ b/main.go
+@@ -317,0 +318,2 @@
++var singlePeak = flag.Int("lab-single-peak", 0, "use this percentage of peak bytes per RTT")
++
+@@ -323,0 +326 @@
++	peak        int
+@@ -330,0 +334,3 @@
++	// Track peak bytes per RTT, including short bursts during startup.
++	flight := int((received - s.lastBytes) * uint64(rtt) / uint64(us-s.lastUS))
++	s.peak = max(s.peak, flight)
+@@ -341,2 +346,0 @@
+-	delta := received - s.lastBytes
+-	flight := int(delta * uint64(rtt) / uint64(us-s.lastUS))
+@@ -352,0 +357,3 @@
++	if *singlePeak != 0 {
++		want = min(want, s.peak*(*singlePeak)/100/unit*unit)
++	}
+@@ -358,0 +366,3 @@
++	if *singlePeak != 0 {
++		fmt.Fprintf(trace, "/%d", *singlePeak)
++	}
+@@ -565,0 +576,3 @@
++	}
++	if *singlePeak != 0 && (*singleMargin != 6 || (*singlePeak != 90 && *singlePeak != 95)) {
++		log.Fatal("invalid WAN peak percentage")
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,22 @@
++
++func TestPeak(t *testing.T) {
++	old := *singlePeak
++	defer func() { *singlePeak = old }()
++	for _, pct := range []int{90, 95} {
++		*singlePeak = pct
++		s := glideState{window: singleStart}
++		s.adjust(6, 8000, 8<<20, 16000)
++		if s.peak != 16<<20 {
++			t.Fatal("incorrect burst estimate")
++		}
++		s.window = 14 << 20
++		got := s.adjust(6, 104000, 92<<20, 16000)
++		want := 14<<20 + 384<<10
++		if pct == 95 {
++			want = 14<<20 + 512<<10
++		}
++		if got != want {
++			t.Fatalf("got %d, want %d", got, want)
++		}
++	}
++}

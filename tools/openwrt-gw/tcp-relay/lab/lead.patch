@@ -1,0 +1,53 @@
+--- a/main.go
++++ b/main.go
+@@ -188,0 +189,29 @@
++// VM only. Let small requests through immediately. After the first 64 KiB
++// of upstream payload, test a single pause when many connections overlap.
++var lead = flag.Bool("lab-lead", false, "give concurrent downloads a 120 ms head start")
++
++func initialPause(enabled bool, active int64) time.Duration {
++	if enabled && active >= 8 {
++		return 120 * time.Millisecond
++	}
++	return 0
++}
++
++func copyUpload(dst, src *net.TCPConn) error {
++	n, err := io.CopyN(dst, src, 64<<10)
++	if err == io.EOF {
++		return nil
++	}
++	if err != nil {
++		return err
++	}
++	active := inFlight.Load()
++	pause := initialPause(*lead, active)
++	start := time.Now()
++	time.Sleep(pause)
++	waited := time.Since(start)
++	fmt.Printf("LEAD %d %d %d %d %d\n", dst.RemoteAddr().(*net.TCPAddr).Port, n, active, pause.Microseconds(), waited.Microseconds())
++	_, err = io.Copy(dst, src)
++	return err
++}
++
+@@ -206,0 +236,2 @@
++		} else if *checkUploads && src == client {
++			err = copyUpload(dst, src)
+--- a/main_test.go
++++ b/main_test.go
+@@ -13,0 +14,15 @@
++func TestUploadLead(t *testing.T) {
++	for _, n := range []int64{1, 7, 8, 16} {
++		if initialPause(false, n) != 0 {
++			t.Fatal("control waited")
++		}
++		want := time.Duration(0)
++		if n >= 8 {
++			want = 120 * time.Millisecond
++		}
++		if initialPause(true, n) != want {
++			t.Fatalf("wrong pause at %d connections", n)
++		}
++	}
++}
++

@@ -1,0 +1,75 @@
+--- a/main.go
++++ b/main.go
+@@ -715 +715 @@
+-var rebound = flag.Int("lab-rebound", 0, "0: reference, 1: recover any group, 2: download-only, 3: also allow slower members")
++var rebound = flag.Int("lab-rebound", 0, "0: reference, 1: recover any group, 2: download-only, 3: also allow slower members, 4: respond early when all slow, 5: smaller staged increases")
+@@ -717,0 +718 @@
++	follow  int
+@@ -748,0 +750,18 @@
++		// A single slow sample suffices only if even the fastest member
++		// is below 1075 Mb/s. Never use the simulated delay as an input.
++		early := dip && high*8 < 1075*us
++		if *rebound == 5 && w.follow > 0 &&
++			(total*8 < 6000*us || total*8 >= 9000*us || low*8 < 500*us || high*8 >= 1200*us || w.current >= limit) {
++			w.follow = 0
++		}
++		if *rebound >= 4 && (early || w.follow > 0) && w.current < limit {
++			w.recent, w.dip, w.even, w.pending = 0, false, false, false
++			if *rebound == 5 {
++				if early {
++					w.follow = 3
++				}
++				w.follow--
++				return min(w.current+192, limit)
++			}
++			return min(w.current+512, limit)
++		}
+@@ -1158 +1177 @@
+-	if *rebound != 0 && (*rebound < 0 || *rebound > 3 || *flight8 != 2 || *tailRatio == 0) {
++	if *rebound != 0 && (*rebound < 0 || *rebound > 5 || *flight8 != 2 || *tailRatio == 0) {
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,43 @@
++
++func TestSnap8(t *testing.T) {
++	old, policy := *rebound, *flight8
++	defer func() { *rebound, *flight8 = old, policy }()
++	*rebound, *flight8 = 4, 2
++	w := liftWindow{initial: 1536, current: 2432}
++	check := func(total, low, high uint64, want int) {
++		t.Helper()
++		w.current = w.next(3200, 250000, total*31250, low*31250, high*31250)
++		if w.current != want {
++			t.Fatalf("total=%d fastest=%d got %d, want %d", total, high, w.current, want)
++		}
++	}
++	check(7800, 700, 1040, 2432) // No recent peak.
++	check(9000, 910, 1250, 2432)
++	check(7700, 499, 1040, 2432)
++	check(7800, 700, 1074, 2944)
++	check(7800, 700, 1074, 2944) // A new peak is required.
++	check(9000, 910, 1250, 2944)
++	check(7800, 700, 1040, 3200)
++	w = liftWindow{initial: 1536, current: 2432}
++	check(9000, 910, 1250, 2432)
++	check(8000, 850, 1075, 2432)
++	check(8000, 850, 1075, 2784) // Keep the two-sample path.
++	w = liftWindow{initial: 896, current: 2432}
++	check(9000, 910, 1250, 2432)
++	check(7800, 700, 1040, 2432)
++	*rebound = 5
++	w = liftWindow{initial: 1536, current: 2432}
++	check(9200, 910, 1250, 2432)
++	check(7800, 700, 1040, 2624)
++	check(8400, 840, 1100, 2816)
++	check(8800, 960, 1199, 3008)
++	check(8800, 960, 1199, 3008)
++	w = liftWindow{initial: 1536, current: 2432}
++	check(9200, 910, 1250, 2432)
++	check(7800, 700, 1040, 2624)
++	check(9000, 910, 1180, 2624)
++	check(8800, 960, 1199, 2624) // Recovered groups discard the remaining steps.
++	w = liftWindow{initial: 896, current: 2432}
++	check(9200, 910, 1250, 2432)
++	check(7800, 700, 1040, 2432)
++}

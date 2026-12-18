@@ -1,0 +1,155 @@
+--- a/main.go
++++ b/main.go
+@@ -236,0 +237,41 @@
++// Change only the LAN socket of a bulk upload. Leave the reverse
++// direction, WAN queue and small client requests alone.
++var inlet = flag.Int("lab-inlet-kib", -1, "LAN receive buffer for uploads (0: automatic)")
++var inletEarly = flag.Bool("lab-inlet-early", false, "set the LAN buffer after the first 64 KiB")
++
++func applyInlet(c *net.TCPConn, kib int) error {
++	switch kib {
++	case 0:
++		return nil
++	case 2048, 3840:
++		return setWindowSize(c, kib<<10, 256)
++	default:
++		return fmt.Errorf("invalid LAN upload window %d", kib)
++	}
++}
++
++func readInlet(c *net.TCPConn) (int, int, int32, error) {
++	raw, err := c.SyscallConn()
++	if err != nil {
++		return 0, 0, 0, err
++	}
++	var size, window int
++	var waiting int32
++	var inner error
++	err = raw.Control(func(fd uintptr) {
++		size, inner = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF)
++		if inner != nil {
++			return
++		}
++		window, inner = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_WINDOW_CLAMP)
++		if inner != nil {
++			return
++		}
++		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, syscall.TIOCINQ, uintptr(unsafe.Pointer(&waiting)))
++		if errno != 0 {
++			inner = errno
++		}
++	})
++	return size, window, waiting, errors.Join(inner, err)
++}
++
+@@ -239 +280,17 @@
+-	n, err := io.CopyN(dst, src, 1<<20)
++	var prefix int64
++	if *inletEarly {
++		var err error
++		prefix, err = io.CopyN(dst, src, 64<<10)
++		if err == io.EOF {
++			return nil
++		}
++		if err != nil {
++			return err
++		}
++		if err := applyInlet(src, *inlet); err != nil {
++			return err
++		}
++		fmt.Printf("INLET_SET %d %d %d\n", dst.RemoteAddr().(*net.TCPAddr).Port, prefix, *inlet)
++	}
++	n, err := io.CopyN(dst, src, (1<<20)-prefix)
++	n += prefix
+@@ -260,0 +318,6 @@
++	if *inlet >= 0 && !*inletEarly {
++		if err := applyInlet(src, *inlet); err != nil {
++			return err
++		}
++		fmt.Printf("INLET_SET %d %d %d\n", dst.RemoteAddr().(*net.TCPAddr).Port, n, *inlet)
++	}
+@@ -555 +618 @@
+-	if kib != 0 && size == 3840<<10 {
++	if kib != 0 && (size == 3840<<10 || (size == 2048<<10 && kib == 256)) {
+@@ -983 +1046 @@
+-func observeWAN(c *net.TCPConn, done chan<- struct{}) {
++func observeWAN(c, client *net.TCPConn, done chan<- struct{}) {
+@@ -999,0 +1063,8 @@
++		if *inlet >= 0 && ms >= 2000 {
++			size, window, waiting, err := readInlet(client)
++			if err != nil {
++				log.Fatal(err)
++			}
++			fmt.Printf("INLET_Q %d %d %d %d %d %d\n", c.RemoteAddr().(*net.TCPAddr).Port,
++				ms, monoUS(), size, window, waiting)
++		}
+@@ -1038 +1109 @@
+-		go observeWAN(tcp, done)
++		go observeWAN(tcp, client, done)
+@@ -1157,0 +1229,13 @@
++	if *inletEarly && (*inlet != 0 && *inlet != 2048) {
++		log.Fatal("invalid early LAN buffer")
++	}
++	if *inlet != -1 {
++		if *rebound != 2 || *spreadMS != 0 || !*sampleLong || (*inlet != 0 && *inlet != 2048 && *inlet != 3840) {
++			log.Fatal("invalid LAN upload experiment")
++		}
++		if *inletEarly {
++			fmt.Printf("INLET %d 64\n", *inlet)
++		} else {
++			fmt.Printf("INLET %d\n", *inlet)
++		}
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,50 @@
++
++func TestInlet(t *testing.T) {
++	old, early := *inlet, *inletEarly
++	defer func() { *inlet, *inletEarly = old, early }()
++	*inlet, *inletEarly = 2048, true
++	for _, n := range []int{1234, (64 << 10) - 1, 64 << 10, (64 << 10) + 1} {
++		client, src := tcpPair(t)
++		dst, server := tcpPair(t)
++		done := make(chan error, 1)
++		go func() { done <- errors.Join(spreadUpload(dst, src), dst.CloseWrite()) }()
++		payload := make([]byte, n)
++		for i := range payload {
++			payload[i] = byte(i)
++		}
++		if _, err := client.Write(payload); err != nil {
++			t.Fatal(err)
++		}
++		if err := client.CloseWrite(); err != nil {
++			t.Fatal(err)
++		}
++		data, readErr := io.ReadAll(server)
++		if pumpErr := <-done; pumpErr != nil || readErr != nil || string(data) != string(payload) {
++			t.Fatal(n, len(data), pumpErr, readErr)
++		}
++		size, window, _, err := readInlet(src)
++		if err != nil || (size == 2048<<10 && window == 256<<10) != (n >= 64<<10) {
++			t.Fatal(n, size, window, err)
++		}
++	}
++	for _, kib := range []int{0, 2048, 3840} {
++		peer, c := tcpPair(t)
++		before, clamp, _, err := readInlet(c)
++		if err != nil || before <= 0 {
++			t.Fatal(before, err)
++		}
++		if err := applyInlet(c, kib); err != nil {
++			t.Fatal(err)
++		}
++		size, window, waiting, err := readInlet(c)
++		if kib != 0 {
++			before, clamp = kib<<10, 256<<10
++		}
++		if err != nil || size != before || window != clamp || waiting != 0 {
++			t.Fatal(size, window, waiting, err)
++		}
++		if applyInlet(peer, 7) == nil {
++			t.Fatal("unexpected inlet size accepted")
++		}
++	}
++}

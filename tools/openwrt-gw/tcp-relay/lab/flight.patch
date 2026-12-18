@@ -1,0 +1,25 @@
+--- a/main.go
++++ b/main.go
+@@ -129 +129,2 @@
+-	segments     uint32
++	segments     uint32
++	cwnd         uint32
+@@ -169 +170,2 @@
+-		result.segments = binary.NativeEndian.Uint32(info[100:104])
++		result.segments = binary.NativeEndian.Uint32(info[100:104])
++		result.cwnd = binary.NativeEndian.Uint32(info[80:84])
+@@ -750,2 +752,12 @@
+-		return fmt.Errorf("configure WAN socket: %w", err)
+-	}
++		return fmt.Errorf("configure WAN socket: %w", err)
++	}
++	// VM only. Observe the WAN socket before the relay can write any payload.
++	initial, err := readLeg(tcp, "bbr")
++	if err != nil || initial.sent != 0 {
++		tcp.Close()
++		return errors.Join(err, errors.New("invalid initial WAN sample"))
++	}
++	if _, err := fmt.Printf("CWND %d %d\n", dst.Port(), initial.cwnd); err != nil {
++		tcp.Close()
++		return err
++	}

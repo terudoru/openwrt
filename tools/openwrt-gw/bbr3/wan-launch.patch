@@ -1,0 +1,57 @@
+--- a/net/ipv4/tcp_bbr.c
++++ b/net/ipv4/tcp_bbr.c
+@@ -521,0 +522,50 @@
++/* Isolated VM only. Check the same startup samples in both arms.
++ * Do not alter the passive LAN socket or subsequent ProbeBW cycles.
++ */
++static bool lab_launch_guard __read_mostly;
++module_param_named(lab_launch_guard, lab_launch_guard, bool, 0600);
++static DEFINE_PER_CPU(unsigned long, lab_launch_total);
++static DEFINE_PER_CPU(unsigned long, lab_launch_delayed);
++static DEFINE_PER_CPU(unsigned long, lab_launch_exits);
++
++static int lab_read_launch(char *buf, const struct kernel_param *kp)
++{
++	unsigned long total = 0, delayed = 0, exits = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		total += READ_ONCE(per_cpu(lab_launch_total, cpu));
++		delayed += READ_ONCE(per_cpu(lab_launch_delayed, cpu));
++		exits += READ_ONCE(per_cpu(lab_launch_exits, cpu));
++	}
++	return scnprintf(buf, PAGE_SIZE, "%lu %lu %lu\n", total, delayed, exits);
++}
++
++static const struct kernel_param_ops lab_launch_ops = { .get = lab_read_launch };
++module_param_cb(lab_launch_stats, &lab_launch_ops, NULL, 0400);
++
++static void lab_check_launch(struct sock *sk, const struct rate_sample *rs)
++{
++	struct bbr *bbr = inet_csk_ca(sk);
++	const struct tcp_sock *tp = tcp_sk(sk);
++	u32 rtt;
++
++	if (bbr->mode != BBR_STARTUP || bbr_full_bw_reached(sk) ||
++	    inet_csk(sk)->icsk_ca_ops != &lab_m[1] || tp->delivered < 512 ||
++	    rs->is_app_limited || rs->rtt_us <= 0 || !bbr_max_bw(sk))
++		return;
++
++	this_cpu_inc(lab_launch_total);
++	/* Require both the current and smoothed RTT to exceed the minimum.
++	 * Trigger the normal DRAIN transition without imposing a rate limit.
++	 */
++	rtt = min_t(u32, tp->srtt_us >> 3, rs->rtt_us);
++	if (rtt > bbr->min_rtt_us && rtt - bbr->min_rtt_us >= 750) {
++		this_cpu_inc(lab_launch_delayed);
++		if (READ_ONCE(lab_launch_guard)) {
++			this_cpu_inc(lab_launch_exits);
++			bbr->full_bw_reached = 1;
++		}
++	}
++}
++
+@@ -2070 +2120,2 @@
+-	bbr_check_full_bw_reached(sk, rs, ctx);
++	bbr_check_full_bw_reached(sk, rs, ctx);
++	lab_check_launch(sk, rs);

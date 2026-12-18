@@ -1,0 +1,117 @@
+--- a/main.go
++++ b/main.go
+@@ -18,0 +19 @@
++	"sort"
+@@ -634,0 +636,48 @@
++// VM only. Freeze the ranking when the eight downloads first earn a
++// larger window. The relay never sorts on a port number or an address.
++var biasKiB = flag.Int("lab-bias-kib", 0, "opening window shift for the faster half of duplex downloads")
++
++func openingOrder(totals map[*net.TCPConn]uint64) []*net.TCPConn {
++	order := make([]*net.TCPConn, 0, len(totals))
++	for c := range totals {
++		order = append(order, c)
++	}
++	sort.Slice(order, func(i, j int) bool { return totals[order[i]] > totals[order[j]] })
++	return order
++}
++
++// Four equal increments and four equal deductions. Taper the offset at
++// both ends so every socket can only grow and all finish at 2240 KiB.
++func openingShare(kib, bias, rank int) int {
++	room := min((kib-896)/2, (2240-kib)/2)
++	shift := min(room, max(-room, bias))
++	if rank < 4 {
++		return kib + shift
++	}
++	return kib - shift
++}
++
++func (w *liftWindow) allocate(tick, next int) {
++	var trace strings.Builder
++	if w.order == nil {
++		w.order = openingOrder(w.bytes)
++		if len(w.order) != 8 {
++			log.Fatal("incomplete opening group")
++		}
++		fmt.Fprintf(&trace, "RANKING %d", tick)
++		for _, c := range w.order {
++			fmt.Fprintf(&trace, " %d %d", c.RemoteAddr().(*net.TCPAddr).Port, w.bytes[c])
++		}
++		trace.WriteByte('\n')
++	}
++	fmt.Fprintf(&trace, "SHARES %d", tick)
++	for rank, c := range w.order {
++		kib := openingShare(next, *biasKiB, rank)
++		if err := setWindowSize(c, 3840<<10, kib); err != nil {
++			log.Fatal(err)
++		}
++		fmt.Fprintf(&trace, " %d", kib)
++	}
++	fmt.Println(trace.String())
++}
++
+@@ -648,0 +698,3 @@
++		if w.initial == 896 && w.order == nil {
++			w.bytes[c] = value
++		}
+@@ -664,5 +716,10 @@
+-		for c := range s.members {
+-			if err := setWindowSize(c, 3840<<10, next); err != nil {
+-				log.Fatal(err)
+-			}
+-			writes++
++		if w.initial == 896 {
++			w.allocate(tick, next)
++			writes += len(w.order)
++		} else {
++			for c := range s.members {
++				if err := setWindowSize(c, 3840<<10, next); err != nil {
++					log.Fatal(err)
++				}
++				writes++
++			}
+@@ -683,0 +741 @@
++	order   []*net.TCPConn
+@@ -1122,0 +1181,4 @@
++		if *staggerMS != 0 || (*biasKiB != 0 && *biasKiB != -128 && *biasKiB != 128) {
++			log.Fatal("invalid opening balance trial")
++		}
++		fmt.Printf("BIAS %d\n", *biasKiB)
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,34 @@
++
++func TestOpeningBalance(t *testing.T) {
++	totals := make(map[*net.TCPConn]uint64)
++	for _, n := range []uint64{4, 8, 1, 4, 2, 7, 6, 5} {
++		totals[new(net.TCPConn)] = n
++	}
++	order := openingOrder(totals)
++	for i, want := range []uint64{8, 7, 6, 5, 4, 4, 2, 1} {
++		if totals[order[i]] != want {
++			t.Fatal("duplicate connection or incorrect order")
++		}
++		delete(totals, order[i])
++	}
++	for _, bias := range []int{-128, 0, 128} {
++		var last [8]int
++		for kib := 896; kib <= 2240; kib++ {
++			sum := 0
++			for rank := range last {
++				n := openingShare(kib, bias, rank)
++				if n < last[rank] || n < 896 || n > 2240 || (bias == 0 && n != kib) {
++					t.Fatalf("bias %d rank %d window %d got %d", bias, rank, kib, n)
++				}
++				if kib == 1664 && ((rank < 4 && n != kib+bias) || (rank >= 4 && n != kib-bias)) {
++					t.Fatal("incorrect shift at the change of slope")
++				}
++				last[rank] = n
++				sum += n
++			}
++			if sum != 8*kib {
++				t.Fatal("aggregate window changed")
++			}
++		}
++	}
++}

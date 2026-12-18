@@ -1,0 +1,68 @@
+--- a/main.go
++++ b/main.go
+@@ -781,0 +782,3 @@
++// VM only. Observe out-of-order delivery while the group is still fast.
++var damp8 = flag.Int("lab-damp8", -1, "out-of-order packets per sample before a small duplex clamp reduction")
++
+@@ -782,0 +786 @@
++	ofoSum  uint64
+@@ -804,0 +809,4 @@
++	if duplex && *damp8 > 0 && w.ofoSum >= uint64(*damp8) && total*8 >= 9000*us {
++		w.pending, w.even = false, false
++		return max(w.current-32, 2240)
++	}
+@@ -917 +925 @@
+-	w.changed = 0
++	w.changed, w.ofoSum = 0, 0
+@@ -923,0 +932 @@
++		w.ofoSum += uint64(outOfOrder - w.ofo[c])
+@@ -1335,0 +1345,7 @@
++	if *damp8 != -1 {
++		if (*damp8 != 0 && *damp8 != 2048) || *liftKiB != 3200 || *flight8 != 2 ||
++			!*inletEarly || *inlet != 2048 || *guard8 != 0 || *marginCC != "bbr_m1" {
++			log.Fatal("invalid duplex disorder comparison")
++		}
++		fmt.Printf("DAMP8 %d\n", *damp8)
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,39 @@
++
++func TestDamp8(t *testing.T) {
++	policy, cruise, soft := *damp8, *cruiseMbps, *softStep
++	defer func() { *damp8, *cruiseMbps, *softStep = policy, cruise, soft }()
++	*cruiseMbps, *softStep = 9250, true
++	for _, tc := range []struct {
++		initial, current int
++		rate, disorder   uint64
++		policy, want     int
++	}{
++		{896, 2400, 9000, 2048, 2048, 2368},
++		{896, 3200, 9200, 3000, 2048, 3168},
++		{896, 2240, 9100, 2048, 2048, 2240},
++		{896, 2400, 9000, 2047, 2048, 2432},
++		{896, 2400, 8999, 2048, 2048, 2400},
++		{896, 2400, 9000, 2048, 0, 2432},
++		{1536, 2432, 9000, 2048, 2048, 2432},
++	} {
++		*damp8 = tc.policy
++		w := liftWindow{initial: tc.initial, current: tc.current, ofoSum: tc.disorder}
++		got := w.next(3200, 250000, tc.rate*31250, 800*31250, 1250*31250)
++		if tc.rate == 8999 && (!w.pending || w.next(3200, 250000, tc.rate*31250, 800*31250, 1250*31250) != 2432) {
++			t.Fatal("expected regular two-sample growth below the threshold")
++		}
++		if got != tc.want {
++			t.Fatalf("%+v got %d", tc, got)
++		}
++	}
++	*damp8 = 2048
++	w := liftWindow{initial: 896, current: 2432, pending: true, even: true, ofoSum: 2048}
++	w.current = w.next(3200, 250000, 9000*31250, 800*31250, 1250*31250)
++	if w.pending || w.even || w.current != 2400 {
++		t.Fatal("stale growth decision after a reduction")
++	}
++	w.ofoSum = 0
++	if w.next(3200, 250000, 9100*31250, 800*31250, 1250*31250) != 2432 {
++		t.Fatal("regular window growth did not resume")
++	}
++}

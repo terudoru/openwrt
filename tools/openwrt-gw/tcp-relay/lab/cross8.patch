@@ -1,0 +1,62 @@
+--- a/main.go
++++ b/main.go
+@@ -782 +782 @@
+-var coast8 = flag.Int("lab-coast8", -1, "duplex receive window hold near line rate (0 off, 1 on)")
++var coast8 = flag.Int("lab-coast8", -1, "duplex hold at 9100 Mbit/s (1 reference, 7 one early reduction)")
+@@ -784,0 +785 @@
++	crossed bool
+@@ -810 +811 @@
+-	if duplex && *coast8 == 1 {
++	if duplex && *coast8 > 0 {
+@@ -822,0 +824,8 @@
++			// Leave a little room for bursts only on the first crossing.
++			// Skip enlarged recovery buffers. Do not retry after a dip.
++			if *coast8 == 7 && !w.crossed {
++				w.crossed = true
++				if w.current >= 2240 && w.current <= 2432 {
++					return w.current - 64
++				}
++			}
+@@ -931,0 +941 @@
++	start := monoUS()
+@@ -980,0 +991 @@
++	fmt.Printf("CROSS_TICK %d %d %d\n", seq, start, monoUS())
+@@ -1327 +1338 @@
+-		if (*coast8 != 0 && *coast8 != 1) || *liftKiB != 3200 || *flight8 != 2 || *rebound != 2 ||
++		if (*coast8 != 1 && *coast8 != 7) || *liftKiB != 3200 || *flight8 != 2 || *rebound != 2 ||
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,33 @@
++
++func TestCross8(t *testing.T) {
++	policy, cruise := *coast8, *cruiseMbps
++	defer func() { *coast8, *cruiseMbps = policy, cruise }()
++	*coast8, *cruiseMbps = 7, 9250
++	w := liftWindow{initial: 896, current: 2240}
++	check := func(rate uint64, want int, crossed bool) {
++		t.Helper()
++		w.current = w.next(3200, 250000, rate*31250, 1000*31250, 1200*31250)
++		if w.current != want || w.crossed != crossed || w.pending || w.even {
++			t.Fatalf("rate %d got %+v, want %d crossed %t", rate, w, want, crossed)
++		}
++	}
++	check(9099, 2272, false)
++	w.pending, w.even = true, true
++	check(9100, 2208, true)
++	check(9200, 2208, true)
++	check(8999, 2208, true)
++	check(8999, 2240, true)
++	check(9150, 2240, true)
++	check(8499, 2272, true)
++	w = liftWindow{initial: 896, current: 2240}
++	check(9100, 2176, true)
++	w = liftWindow{initial: 896, current: 2432}
++	check(9100, 2368, true)
++	w = liftWindow{initial: 896, current: 2464}
++	check(9100, 2464, true)
++	w = liftWindow{initial: 1536, current: 2432}
++	check(9100, 2432, false)
++	*coast8 = 1
++	w = liftWindow{initial: 896, current: 2240}
++	check(9100, 2240, false)
++}

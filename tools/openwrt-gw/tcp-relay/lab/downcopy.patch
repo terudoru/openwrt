@@ -1,0 +1,43 @@
+--- a/main.go
++++ b/main.go
+@@ -773,0 +774,37 @@
++// VM only. Keep the initial 64 KiB and all upload traffic on the same
++// paths. Hide WriteTo and ReadFrom so CopyBuffer uses the chosen slice.
++var downBufferKiB = flag.Int("lab-down-buffer-kib", -1, "bulk download buffer, 0 for normal io.Copy")
++
++type downloadWriter struct {
++	io.Writer
++	calls, largest int
++}
++
++func (w *downloadWriter) Write(p []byte) (int, error) {
++	n, err := w.Writer.Write(p)
++	w.calls++
++	w.largest = max(w.largest, n)
++	return n, err
++}
++
++func copyBody(dst, src *net.TCPConn) error {
++	kib := *downBufferKiB
++	if kib < 0 {
++		_, err := io.Copy(dst, src)
++		return err
++	}
++	var n int64
++	var err error
++	w := downloadWriter{Writer: dst}
++	switch kib {
++	case 0:
++		n, err = io.Copy(dst, src)
++	case 256:
++		n, err = io.CopyBuffer(&w, struct{ io.Reader }{src}, make([]byte, kib<<10))
++	default:
++		return fmt.Errorf("invalid bulk download buffer %d", kib)
++	}
++	fmt.Printf("DOWN_COPY %d %d %d %d %d\n", src.RemoteAddr().(*net.TCPAddr).Port, kib, n, w.calls, w.largest)
++	return err
++}
++
+@@ -783 +820 @@
+-		_, err = io.Copy(dst, src)
++		err = copyBody(dst, src)

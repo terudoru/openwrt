@@ -1,0 +1,52 @@
+--- a/main.go
++++ b/main.go
+@@ -1243,0 +1244,13 @@
++var fdWarm = flag.Int("lab-fdwarm", -1, "grow the descriptor table before accepting lab traffic")
++
++// A 16-flow run needs sockets and splice pipes in both directions.
++// F_DUPFD_CLOEXEC does not overwrite an occupied descriptor. Only the
++// table capacity survives Close. Leave the open-file limit unchanged.
++func warmFDTable(fd uintptr) (int, error) {
++	dup, _, errno := syscall.Syscall(syscall.SYS_FCNTL, fd, syscall.F_DUPFD_CLOEXEC, 127)
++	if errno != 0 {
++		return -1, errno
++	}
++	return int(dup), syscall.Close(int(dup))
++}
++
+@@ -1327,0 +1341,3 @@
++	if *fdWarm < -1 || *fdWarm > 1 || (*fdWarm >= 0 && (*coast8 != 1 || *spreadMS != 0 || *marginCC != "bbr_m1")) {
++		log.Fatal("invalid descriptor table comparison")
++	}
+@@ -1399,0 +1416,13 @@
++	}
++
++	if *fdWarm >= 0 {
++		fd := -1
++		begin := monoUS()
++		if *fdWarm == 1 {
++			var err error
++			fd, err = warmFDTable(os.Stdout.Fd())
++			if err != nil {
++				log.Fatal(err)
++			}
++		}
++		fmt.Printf("FDWARM %d %d %d\n", *fdWarm, fd, monoUS()-begin)
+--- a/main_test.go
++++ b/main_test.go
+@@ -977,0 +978,15 @@
++
++func TestWarmFDTable(t *testing.T) {
++	if fd, err := warmFDTable(^uintptr(0)); fd != -1 || err != syscall.EBADF {
++		t.Fatalf("invalid fd returned %d, %v", fd, err)
++	}
++	for i := 0; i < 2; i++ {
++		fd, err := warmFDTable(1)
++		if err != nil || fd != 127 {
++			t.Fatalf("warm %d returned %d, %v", i, fd, err)
++		}
++		if _, _, err := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd), syscall.F_GETFD, 0); err != syscall.EBADF {
++			t.Fatalf("temporary descriptor %d still open", fd)
++		}
++	}
++}

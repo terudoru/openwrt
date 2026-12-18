@@ -1,0 +1,50 @@
+--- a/main.go
++++ b/main.go
+@@ -772,0 +773,10 @@
++// finishWindow spreads only the unearned remainder after the 240 ms deadline.
++// Preserve both the credit curve before the deadline and the handover target.
++func finishWindow(policy int, us int64, current, target int) (int, bool) {
++	if policy != 12 || us < 240000 {
++		return target, us < 240000
++	}
++	next := min(current+32, target)
++	return next, next < target
++}
++
+@@ -790,0 +801 @@
++	more := us < 240000
+@@ -801 +812 @@
+-			next = min(next, *settleKiB)
++			next, more = finishWindow(*active8, us, w.current, min(next, *settleKiB))
+@@ -814 +825 @@
+-	if us < 240000 {
++	if more {
+@@ -1583 +1594 @@
+-	if (*active8 >= 5 && !*family8) || (*family8 && !familyGapOK(*active8, *startGap)) {
++	if ((*active8 == 5 || *active8 == 6) && !*family8) || (*family8 && !familyGapOK(*active8, *startGap)) {
+@@ -1587 +1598 @@
+-		if (*active8 < 0 || *active8 > 6) || *coast8 != 1 {
++		if (*active8 < 0 || (*active8 > 6 && *active8 != 12)) || *coast8 != 1 {
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,20 @@
++
++func TestFinishWindow(t *testing.T) {
++	for _, test := range []struct {
++		policy, us, current, target, want int
++		more                              bool
++	}{
++		{0, 240000, 2030, 2240, 2240, false},
++		{12, 239999, 1960, 2030, 2030, true},
++		{12, 240000, 2030, 2240, 2062, true},
++		{12, 250001, 2190, 2240, 2222, true},
++		{12, 252001, 2222, 2240, 2240, false},
++		{12, 240000, 2208, 2240, 2240, false},
++		{12, 240000, 2240, 2240, 2240, false},
++	} {
++		got, more := finishWindow(test.policy, int64(test.us), test.current, test.target)
++		if got != test.want || more != test.more {
++			t.Fatal(test, got, more)
++		}
++	}
++}

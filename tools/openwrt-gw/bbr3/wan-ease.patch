@@ -1,0 +1,42 @@
+--- a/net/ipv4/tcp_bbr.c
++++ b/net/ipv4/tcp_bbr.c
+@@ -529 +529 @@
+-static DEFINE_PER_CPU(unsigned long, lab_launch_exits);
++static DEFINE_PER_CPU(unsigned long, lab_launch_paced);
+@@ -533 +533 @@
+-	unsigned long total = 0, delayed = 0, exits = 0;
++	unsigned long total = 0, delayed = 0, paced = 0;
+@@ -539 +539 @@
+-		exits += READ_ONCE(per_cpu(lab_launch_exits, cpu));
++		paced += READ_ONCE(per_cpu(lab_launch_paced, cpu));
+@@ -541 +541 @@
+-	return scnprintf(buf, PAGE_SIZE, "%lu %lu %lu\n", total, delayed, exits);
++	return scnprintf(buf, PAGE_SIZE, "%lu %lu %lu\n", total, delayed, paced);
+@@ -547 +547 @@
+-static void lab_check_launch(struct sock *sk, const struct rate_sample *rs)
++static bool lab_ease_launch(struct sock *sk, const struct rate_sample *rs)
+@@ -556 +556 @@
+-		return;
++		return false;
+@@ -560 +559,0 @@
+-	 * Trigger the normal DRAIN transition without imposing a rate limit.
+@@ -566,2 +565,2 @@
+-			this_cpu_inc(lab_launch_exits);
+-			bbr->full_bw_reached = 1;
++			this_cpu_inc(lab_launch_paced);
++			return true;
+@@ -569,0 +569 @@
++	return false;
+@@ -2121 +2120,0 @@
+-	lab_check_launch(sk, rs);
+@@ -2208 +2207,9 @@
+-	bbr_set_pacing_rate(sk, bw, bbr->pacing_gain);
++	if (lab_ease_launch(sk, rs)) {
++		/* STARTUP normally only raises the rate. Allow a temporary
++		 * decrease without changing the gain, cwnd or phase in BBR.
++		 */
++		WRITE_ONCE(sk->sk_pacing_rate,
++			   bbr_bw_to_pacing_rate(sk, bw, BBR_UNIT * 3 / 2));
++	} else {
++		bbr_set_pacing_rate(sk, bw, bbr->pacing_gain);
++	}

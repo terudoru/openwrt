@@ -1,0 +1,60 @@
+--- a/main.go
++++ b/main.go
+@@ -692,0 +693,3 @@
++	if hold == 8 {
++		return kib == 2176 && gap == 1000 && warm == 1
++	}
+@@ -788 +791 @@
+-var coast8 = flag.Int("lab-coast8", -1, "duplex receive window hold near line rate (0 off, 1 on)")
++var coast8 = flag.Int("lab-coast8", -1, "duplex receive window hold (1 standard, 8 probe balanced flows after handoff)")
+@@ -816 +819 @@
+-	if duplex && *coast8 == 1 {
++	if duplex && (*coast8 == 1 || *coast8 == 8) {
+@@ -828,0 +832,7 @@
++			// With the smaller opening target, a fast first sample can
++			// leave all eight flows window-limited. Probe in small steps
++			// only when all flows are fast and none dominates.
++			if *coast8 == 8 && w.current < 2272 && w.current < limit &&
++				total*8 >= 9000*us && total*8 < *cruiseMbps*us && low*8 >= 1000*us && high*8 < 1200*us {
++				return min(w.current+32, 2272, limit)
++			}
+@@ -1351 +1361,2 @@
+-	if *fdWarm < -1 || *fdWarm > 1 || (*fdWarm >= 0 && (*coast8 != 1 || *spreadMS != 0 || *marginCC != "bbr_m1")) {
++	validHold := *coast8 == 1 || (*coast8 == 8 && taperTarget)
++	if *fdWarm < -1 || *fdWarm > 1 || (*fdWarm >= 0 && (!validHold || *spreadMS != 0 || *marginCC != "bbr_m1")) {
+@@ -1355 +1366 @@
+-		if *coast8 != 1 || *liftKiB != 3200 || *flight8 != 2 || *rebound != 2 ||
++		if !validHold || *liftKiB != 3200 || *flight8 != 2 || *rebound != 2 ||
+--- a/main_test.go
++++ b/main_test.go
+@@ -1012,0 +1013,30 @@
++
++func TestBalancedProbe(t *testing.T) {
++	if !validTaperTarget(2176, 1000, 1, 8) || validTaperTarget(2240, 1000, 1, 8) ||
++		validTaperTarget(2176, 1250, 1, 8) || validTaperTarget(2176, 1000, 0, 8) {
++		t.Fatal("incorrect probe guard")
++	}
++	hold, cruise := *coast8, *cruiseMbps
++	defer func() { *coast8, *cruiseMbps = hold, cruise }()
++	*coast8, *cruiseMbps = 8, 9250
++	w := liftWindow{initial: 896, current: 2176, pending: true, even: true}
++	step := func(rate, slow, fast uint64, want int) {
++		t.Helper()
++		w.current = w.next(3200, 250000, rate*31250, slow*31250, fast*31250)
++		if w.current != want || w.pending || w.even {
++			t.Fatalf("sample %d/%d/%d got %+v want %d", rate, slow, fast, w, want)
++		}
++	}
++	step(9250, 1100, 1199, 2176)
++	step(9100, 999, 1199, 2176)
++	step(9100, 1000, 1200, 2176)
++	step(8999, 1000, 1199, 2176)
++	step(9000, 1000, 1199, 2208)
++	step(9100, 1100, 1199, 2240)
++	step(9249, 1100, 1199, 2272)
++	step(9150, 1100, 1199, 2272)
++	step(8300, 1000, 1100, 2304)
++	w = liftWindow{initial: 896, current: 2176}
++	*coast8 = 1
++	step(9100, 1100, 1199, 2176)
++}

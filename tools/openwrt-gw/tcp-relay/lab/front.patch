@@ -1,0 +1,121 @@
+--- a/main.go
++++ b/main.go
+@@ -502,0 +503,3 @@
++	if *frontMode == 1 && kib > 3200 && kib <= 4096 && size == (kib*3/2)<<10 {
++		return kib << 10
++	}
+@@ -617,0 +621,49 @@
++// VM only. A control follows the same trigger without changing a socket.
++var frontMode = flag.Int("lab-front", -1, "track (0) or expand (1) the fastest download")
++
++type frontWindow struct {
++	streak int
++	limits map[*net.TCPConn]int
++}
++
++func (f *frontWindow) next(enabled, ready bool, us, total, low, high uint64, old int) int {
++	if !ready || total*8 >= 8500*us || low*8 >= 900*us || high*8 < 1280*us {
++		f.streak = 0
++		return old
++	}
++	f.streak++
++	if enabled && f.streak%2 == 0 {
++		return min(4096, old+256)
++	}
++	return old
++}
++
++// Called under s.mu after the common lift decision. Keep each connection's
++// extra space until the group dissolves. The control logs identical samples.
++func (w *liftWindow) frontSample(ready bool, us, total, low, high uint64, deltas map[*net.TCPConn]uint64) {
++	f := &w.front
++	if f.limits == nil {
++		f.limits = make(map[*net.TCPConn]int)
++	}
++	var leader *net.TCPConn
++	for c, delta := range deltas {
++		if delta == high {
++			leader = c
++			break
++		}
++	}
++	old := max(w.current, f.limits[leader])
++	if next := f.next(*frontMode == 1, ready, us, total, low, high, old); next != old {
++		if err := setWindowSize(leader, (next*3/2)<<10, next); err != nil {
++			log.Fatal(err)
++		}
++		f.limits[leader] = next
++	}
++	var line strings.Builder
++	fmt.Fprintf(&line, "FRONT %d %d %d", w.checks, *frontMode, f.streak)
++	for c, delta := range deltas {
++		fmt.Fprintf(&line, " %d %d %d", c.RemoteAddr().(*net.TCPAddr).Port, delta, max(w.current, f.limits[c]))
++	}
++	fmt.Println(line.String())
++}
++
+@@ -618,0 +671,1 @@
++	front   frontWindow
+@@ -670,0 +724,4 @@
++	var deltas map[*net.TCPConn]uint64
++	if *frontMode >= 0 && !w.last.IsZero() {
++		deltas = make(map[*net.TCPConn]uint64, len(s.members))
++	}
+@@ -676,0 +734,3 @@
++		if deltas != nil {
++			deltas[c] = delta
++		}
+@@ -684,0 +745,1 @@
++		ready := w.initial == 896 && w.current == 3200
+@@ -695,0 +757,3 @@
++		if deltas != nil {
++			w.frontSample(ready, us, total, low, high, deltas)
++		}
+@@ -931,0 +996,3 @@
++	if *frontMode < -1 || *frontMode > 1 || (*frontMode >= 0 && (!*trace || *liftKiB != 3200 || !*checkUploads || *creditRatio != 32)) {
++		log.Fatal("invalid fastest-stream trial")
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -631,0 +632,41 @@
++
++func TestFrontWindow(t *testing.T) {
++	for _, off := range []struct {
++		ready            bool
++		total, low, high uint64
++	}{
++		{false, 8000, 600, 1400},
++		{true, 8500, 600, 1400},
++		{true, 8000, 900, 1400},
++		{true, 8000, 600, 1279},
++	} {
++		f := frontWindow{streak: 1}
++		if f.next(true, off.ready, 320000, off.total*40000, off.low*40000, off.high*40000, 3200) != 3200 || f.streak != 0 {
++			t.Fatalf("did not reset after %+v", off)
++		}
++	}
++	for _, enabled := range []bool{false, true} {
++		f := frontWindow{}
++		old := 3200
++		for i, want := range []int{3200, 3456, 3456, 3712, 3712, 3968, 3968, 4096, 4096, 4096} {
++			if !enabled {
++				want = 3200
++			}
++			old = f.next(enabled, true, 250000, 8499*31250, 899*31250, 1280*31250, old)
++			if old != want || f.streak != i+1 {
++				t.Fatalf("step %d got %d, want %d", i, old, want)
++			}
++		}
++	}
++}
++
++func TestFrontRecovery(t *testing.T) {
++	old := *frontMode
++	*frontMode = 1
++	defer func() { *frontMode = old }()
++	for _, kib := range []int{3456, 3712, 3968, 4096} {
++		if receiveWindow((kib*3/2)<<10, kib) != kib<<10 || receiveWindow(32<<20, kib) != 24<<20 {
++			t.Fatal("unexpected clamp or recovery window", kib)
++		}
++	}
++}

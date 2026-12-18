@@ -1,0 +1,49 @@
+--- a/net/ipv4/tcp_bbr.c
++++ b/net/ipv4/tcp_bbr.c
+@@ -521,0 +522,25 @@
++/* Isolated VM only. Compare the two probe decisions at the same ACK.
++ * A deferred probe may affect several decisions on a single socket.
++ */
++static bool lab_rounds_guard __read_mostly;
++module_param_named(lab_rounds_guard, lab_rounds_guard, bool, 0600);
++static DEFINE_PER_CPU(unsigned long, lab_rounds_total);
++static DEFINE_PER_CPU(unsigned long, lab_rounds_different);
++static DEFINE_PER_CPU(unsigned long, lab_rounds_changed);
++
++static int lab_read_rounds(char *buf, const struct kernel_param *kp)
++{
++	unsigned long total = 0, different = 0, changed = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		total += READ_ONCE(per_cpu(lab_rounds_total, cpu));
++		different += READ_ONCE(per_cpu(lab_rounds_different, cpu));
++		changed += READ_ONCE(per_cpu(lab_rounds_changed, cpu));
++	}
++	return scnprintf(buf, PAGE_SIZE, "%lu %lu %lu\n", total, different, changed);
++}
++
++static const struct kernel_param_ops lab_rounds_ops = { .get = lab_read_rounds };
++module_param_cb(lab_rounds_stats, &lab_rounds_ops, NULL, 0400);
++
+@@ -1606 +1631,19 @@
+-	return bbr->rounds_since_probe >= rounds;
++	/* Spread the 63-round threshold by up to eight rounds each way.
++	 * Reuse the per-cycle random wait so the offset is stable across
++	 * ACKs. Leave the wall-clock deadline and small flights untouched.
++	 */
++	if (inet_csk(sk)->icsk_ca_ops == &lab_m[1] && bbr->probe_wait_us &&
++	    bbr_target_inflight(sk) >= rounds + 8 && rounds >= 8) {
++		u32 shifted = rounds - 8 + (bbr->probe_wait_us % 17);
++		bool due = bbr->rounds_since_probe >= shifted;
++
++		this_cpu_inc(lab_rounds_total);
++		if (due != (bbr->rounds_since_probe >= rounds)) {
++			this_cpu_inc(lab_rounds_different);
++			if (READ_ONCE(lab_rounds_guard)) {
++				this_cpu_inc(lab_rounds_changed);
++				return due;
++			}
++		}
++	}
++	return bbr->rounds_since_probe >= rounds;

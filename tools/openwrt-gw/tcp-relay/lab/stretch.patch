@@ -1,0 +1,79 @@
+--- a/main.go
++++ b/main.go
+@@ -608 +608 @@
+-	if *flight8 == 2 && kib > 2432 && kib <= 3200 {
++	if *flight8 == 2 && kib > 2432 && kib <= 4096 {
+@@ -615 +615 @@
+-	if kib > 2432 && kib <= 3200 && size == flightBuffer(kib)<<10 {
++	if kib > 2432 && kib <= 4096 && size == flightBuffer(kib)<<10 {
+@@ -781,0 +782,3 @@
++// VM only. Keep the regular growth policy up to 3200 KiB in both arms.
++var stretchKiB = flag.Int("lab-stretch-kib", 0, "duplex window ceiling after sustained imbalance")
++
+@@ -782,0 +786 @@
++	streak  bool
+@@ -804,0 +809,14 @@
++	if limit == 4096 {
++		// Count only complete intervals at the previous ceiling or above.
++		// After each change require two fresh samples at the new window.
++		if duplex && w.current >= 3200 {
++			slow := total*8 < 8500*us && low*8 < 900*us && high*8 >= 1300*us
++			if slow && w.streak {
++				w.streak = false
++				return min(w.current+256, limit)
++			}
++			w.streak = slow
++			return w.current
++		}
++		limit = 3200
++	}
+@@ -1334,0 +1353,8 @@
++	}
++	if *stretchKiB != 0 {
++		if (*stretchKiB != 3200 && *stretchKiB != 4096) || *liftKiB != 3200 || *flight8 != 2 ||
++			!*inletEarly || *inlet != 2048 || *guard8 != 0 || *marginCC != "bbr_m1" {
++			log.Fatal("invalid duplex window comparison")
++		}
++		*liftKiB = *stretchKiB
++		fmt.Printf("STRETCH %d\n", *stretchKiB)
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,38 @@
++
++func TestStretch(t *testing.T) {
++	old, early := *flight8, *earlyStep
++	defer func() { *flight8, *earlyStep = old, early }()
++	*flight8, *earlyStep = 2, true
++	w := liftWindow{initial: 896, current: 3168}
++	check := func(limit int, total, low, high uint64, want int) {
++		t.Helper()
++		w.current = w.next(limit, 250000, total*31250, low*31250, high*31250)
++		if w.current != want {
++			t.Fatalf("got %d, want %d", w.current, want)
++		}
++	}
++	slow := func(want int) { check(4096, 8499, 899, 1300, want) }
++	slow(3200)
++	slow(3200)
++	check(4096, 8500, 899, 1300, 3200)
++	slow(3200)
++	check(4096, 8499, 900, 1300, 3200)
++	slow(3200)
++	check(4096, 8499, 899, 1299, 3200)
++	for _, want := range []int{3200, 3456, 3456, 3712, 3712, 3968, 3968, 4096, 4096, 4096} {
++		slow(want)
++		if flightBuffer(want) != want*2 || receiveWindow(want*2<<10, want) != want<<10 {
++			t.Fatalf("wrong buffer or clamp at %d", want)
++		}
++	}
++	if receiveWindow(32<<20, 4096) != 24<<20 {
++		t.Fatal("unexpected clamp outside the group")
++	}
++	w = liftWindow{initial: 1536, current: 3200}
++	slow(3200)
++	slow(3200)
++	w = liftWindow{initial: 896, current: 3200}
++	for range 3 {
++		check(3200, 8000, 700, 1450, 3200)
++	}
++}

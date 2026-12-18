@@ -1,0 +1,38 @@
+--- a/main.go
++++ b/main.go
+@@ -1027 +1027,5 @@
+-				s.limits[p] = min(s.limits[p]+128, 3200)
++				step := 128
++				if *active8 == 9 {
++					step = 256
++				}
++				s.limits[p] = min(s.limits[p]+step, 3200)
+@@ -1193 +1197 @@
+-	if *active8 == 8 && w.initial == 896 {
++	if (*active8 == 8 || *active8 == 9) && w.initial == 896 {
+@@ -1798 +1802 @@
+-		if (*active8 < 0 || *active8 > 8) || *coast8 != 1 {
++		if (*active8 < 0 || *active8 > 9) || *coast8 != 1 {
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,20 @@
++
++func TestQuickWindow(t *testing.T) {
++	orig := *active8
++	defer func() { *active8 = orig }()
++	*active8 = 9
++	s := stableWindow{start: map[int]uint64{1: 400000, 2: 500000}, limits: map[int]int{1: 1024, 2: 1221, 3: 3200}}
++	rates := map[int]uint64{1: 440001, 2: 550000, 3: 1600000}
++	for i := 1; i <= 9; i++ {
++		if !s.adjust(rates, 3200, 7500000) || s.limits[1] != min(1024+i*256, 3200) || s.limits[2] != 1221 || s.limits[3] != 3200 {
++			t.Fatal(i, s.limits)
++		}
++	}
++	if s.adjust(rates, 3200, 7500000) {
++		t.Fatal("extra update")
++	}
++	rates[2]++
++	if !s.adjust(rates, 3200, 7500000) || s.limits[2] != 1477 {
++		t.Fatal(s.limits)
++	}
++}

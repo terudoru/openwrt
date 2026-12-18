@@ -1,0 +1,64 @@
+--- a/main.go
++++ b/main.go
+@@ -606,0 +607,15 @@
++// VM only. Reduce the growth rate after the group has received pivotMiB.
++// A ratio of 32 preserves the original curve, including its deadline.
++var tailRatio = flag.Int("lab-tail-ratio", 0, "KiB received per extra KiB of window after the pivot")
++var pivotMiB = flag.Int("lab-pivot-mib", 36, "MiB before slowing duplex receive window growth")
++
++func taperWindow(pivot, ratio int, us int64, total uint64) int {
++	next := min(2240, creditWindow(32, us, total))
++	at := uint64(pivot) << 20
++	if ratio == 0 || total <= at || us >= 240000 {
++		return next
++	}
++	extra := (total - at) / (uint64(ratio) << 10)
++	return min(next, creditWindow(32, us, at)+int(extra))
++}
++
+@@ -636,1 +651,5 @@
+-		next = creditWindow(*creditRatio, us, total)
++		if *tailRatio != 0 {
++			next = taperWindow(*pivotMiB, *tailRatio, us, total)
++		} else {
++			next = creditWindow(*creditRatio, us, total)
++		}
+@@ -1026,0 +1046,9 @@
++	if *pivotMiB != 36 && ((*pivotMiB != 28 && *pivotMiB != 32) || *tailRatio != 256) {
++		log.Fatal("invalid receive window pivot")
++	}
++	if *tailRatio != 0 {
++		if *settleKiB != 2240 || *creditRatio != 32 || (*tailRatio != 32 && *tailRatio != 128 && *tailRatio != 256) {
++			log.Fatal("invalid late credit ratio")
++		}
++		fmt.Printf("TAKEOFF %d %d\n", *pivotMiB, *tailRatio)
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -13,0 +14,26 @@
++func TestTaperWindow(t *testing.T) {
++	for _, tc := range []struct{ pivot, base, ratio int }{
++		{36, 1792, 32}, {36, 1792, 128}, {36, 1792, 256}, {32, 1664, 256}, {28, 1536, 256},
++	} {
++		step := uint64(tc.ratio) << 10
++		at := uint64(tc.pivot) << 20
++		full := at + uint64(2240-tc.base)*step
++		for _, sample := range []struct {
++			amount uint64
++			want   int
++		}{
++			{0, 896}, {8 << 20, 896}, {(8 << 20) + 32768, 897},
++			{at - 1, tc.base - 1}, {at, tc.base}, {at + step - 1, tc.base}, {at + step, tc.base + 1},
++			{full - 1, 2239}, {full, 2240}, {^uint64(0), 2240},
++		} {
++			if got := taperWindow(tc.pivot, tc.ratio, 239999, sample.amount); got != sample.want {
++				t.Fatalf("pivot %d ratio %d bytes %d got %d, want %d", tc.pivot, tc.ratio, sample.amount, got, sample.want)
++			}
++			if taperWindow(tc.pivot, tc.ratio, 240000, sample.amount) != 2240 ||
++				taperWindow(tc.pivot, 32, 239999, sample.amount) != min(2240, creditWindow(32, 239999, sample.amount)) {
++				t.Fatal("deadline or control changed")
++			}
++		}
++	}
++}
++

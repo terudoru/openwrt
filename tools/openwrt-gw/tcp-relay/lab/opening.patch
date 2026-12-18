@@ -1,0 +1,212 @@
+--- a/main.go
++++ b/main.go
+@@ -197,0 +198,4 @@
++	if *checkUploads {
++		downloads.trackClient(client, true)
++		defer downloads.trackClient(client, false)
++	}
+@@ -455,0 +460,82 @@
++// Both arms read all eight TCP_INFO counters until the regular sampler takes over.
++var openingKiB = flag.Int("lab-opening-kib", 0, "initial clamp for the first 240 ms of overlap")
++
++var checkUploads = flag.Bool("lab-check-uploads", false, "skip the initial reduction when clients are uploading")
++
++func (s *downloadSet) trackClient(c *net.TCPConn, add bool) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if add {
++		if s.clients == nil {
++			s.clients = make(map[*net.TCPConn]struct{})
++		}
++		s.clients[c] = struct{}{}
++	} else {
++		delete(s.clients, c)
++	}
++}
++
++// Called once under s.mu, before the first group resize. No port or address rules.
++func (s *downloadSet) chooseOpening(kib int) (int, error) {
++	uploads := 0
++	for c := range s.clients {
++		n, err := received(c)
++		if err != nil {
++			return 0, err
++		}
++		if n >= 64<<10 {
++			uploads++
++		}
++	}
++	chosen := kib
++	if uploads > 0 {
++		chosen = 2432
++	}
++	fmt.Printf("OPENLOAD %d %d %d %d\n", kib, len(s.clients), uploads, chosen)
++	return chosen, nil
++}
++
++func openingWindow(initial int, elapsed int64, least uint64) int {
++	if initial == 2432 || elapsed >= 240000 || least >= 12<<20 {
++		return 2432
++	}
++	if least >= 4<<20 {
++		return 2112
++	}
++	return initial
++}
++
++func (s *downloadSet) opening(w *liftWindow, start time.Time, tick, writes int) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.lift != w {
++		return
++	}
++	least := ^uint64(0)
++	var total uint64
++	for c := range s.members {
++		value, err := received(c)
++		if err != nil {
++			log.Fatal(err)
++		}
++		total += value
++		least = min(least, value)
++	}
++	us := time.Since(start).Microseconds()
++	if next := openingWindow(w.initial, us, least); next != w.current {
++		for c := range s.members {
++			if err := setWindowSize(c, 3840<<10, next); err != nil {
++				log.Fatal(err)
++			}
++			writes++
++		}
++		w.current = next
++	}
++	fmt.Printf("OPENING %d %d %d %d %d %d %d\n", w.initial, tick, us, least, total, w.current, writes)
++	if us < 240000 {
++		w.timer = time.AfterFunc(10*time.Millisecond, func() { s.opening(w, start, tick+1, writes) })
++	} else {
++		w.timer = time.AfterFunc(time.Until(start.Add(250*time.Millisecond)), func() { s.sample(w) })
++	}
++}
++
+@@ -456,0 +543 @@
++	initial int
+@@ -532,0 +620 @@
++	clients               map[*net.TCPConn]struct{}
+@@ -549,0 +638,7 @@
++	initial := *openingKiB
++	if *checkUploads && n == 8 && join {
++		var err error
++		if initial, err = s.chooseOpening(initial); err != nil {
++			return err
++		}
++	}
+@@ -560,0 +656,5 @@
++			if *openingKiB != 0 {
++				resize = func(c *net.TCPConn, size int) error {
++					return setWindowSize(c, size, initial)
++				}
++			}
+@@ -581 +681,7 @@
+-		w.timer = time.AfterFunc(250*time.Millisecond, func() { s.sample(w) })
++		if *openingKiB != 0 {
++			w.initial, w.current = initial, initial
++			start := time.Now()
++			w.timer = time.AfterFunc(10*time.Millisecond, func() { s.opening(w, start, 1, 0) })
++		} else {
++			w.timer = time.AfterFunc(250*time.Millisecond, func() { s.sample(w) })
++		}
+@@ -659,0 +766,6 @@
++	if *checkUploads && *openingKiB == 0 {
++		log.Fatal("missing opening window")
++	}
++	if *openingKiB != 0 && (*liftKiB != 3200 || (*openingKiB != 1536 && *openingKiB != 2432)) {
++		log.Fatal("invalid opening window")
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -410,0 +411,85 @@
++
++func TestOpeningWindow(t *testing.T) {
++	for _, tc := range []struct {
++		us    int64
++		least uint64
++		want  int
++	}{
++		{10000, 65536, 1536},
++		{110000, 4<<20 - 1, 1536},
++		{110000, 4 << 20, 2112},
++		{239999, 12<<20 - 1, 2112},
++		{239999, 12 << 20, 2432},
++		{240000, 65536, 2432},
++	} {
++		if openingWindow(1536, tc.us, tc.least) != tc.want || openingWindow(2432, tc.us, tc.least) != 2432 {
++			t.Fatalf("unexpected opening window at %+v", tc)
++		}
++	}
++}
++
++func TestOpeningCancellation(t *testing.T) {
++	old, initial := *liftKiB, *openingKiB
++	*liftKiB, *openingKiB = 3200, 1536
++	defer func() { *liftKiB, *openingKiB = old, initial }()
++	s := downloadSet{members: make(map[*net.TCPConn]struct{})}
++	var first *net.TCPConn
++	for i := 0; i < 8; i++ {
++		c, _ := tcpPair(t)
++		if i == 0 {
++			first = c
++		}
++		if err := s.change(c, true, 3840, setReceiveSize); err != nil {
++			t.Fatal(err)
++		}
++	}
++	s.mu.Lock()
++	stale := s.lift
++	if stale == nil {
++		s.mu.Unlock()
++		t.Fatal("missing initial group")
++	}
++	stale.timer.Stop()
++	s.mu.Unlock()
++	restored := 0
++	if err := s.change(first, false, 3840, func(c *net.TCPConn, size int) error {
++		if size == 32<<20 {
++			restored++
++		}
++		return setReceiveSize(c, size)
++	}); err != nil {
++		t.Fatal(err)
++	}
++	s.opening(stale, time.Now().Add(-time.Second), 1, 0)
++	if restored != 7 || s.lift != nil || stale.current != 1536 {
++		t.Fatal("unexpected callback or failed window restoration")
++	}
++}
++
++func TestOpeningUploadDetection(t *testing.T) {
++	var s downloadSet
++	client, relaySide := tcpPair(t)
++	s.trackClient(relaySide, true)
++	check := func(want int) {
++		t.Helper()
++		if got, err := s.chooseOpening(1536); err != nil || got != want {
++			t.Fatal(got, want, err)
++		}
++	}
++	send := func(n int) {
++		t.Helper()
++		if _, err := client.Write(make([]byte, n)); err != nil {
++			t.Fatal(err)
++		}
++		if _, err := io.ReadFull(relaySide, make([]byte, n)); err != nil {
++			t.Fatal(err)
++		}
++	}
++	check(1536)
++	send(65535)
++	check(1536)
++	send(1)
++	check(2432)
++	s.trackClient(relaySide, false)
++	check(1536)
++}

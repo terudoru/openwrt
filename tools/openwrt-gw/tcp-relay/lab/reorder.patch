@@ -1,0 +1,48 @@
+--- a/main.go
++++ b/main.go
+@@ -130,0 +131 @@
++	dups, events uint32
+@@ -156 +157 @@
+-		var info [216]byte
++		var info [224]byte
+@@ -170,0 +172,2 @@
++		result.dups = binary.NativeEndian.Uint32(info[216:220])
++		result.events = binary.NativeEndian.Uint32(info[220:224])
+@@ -174,0 +178,17 @@
++// VM only. Verify each new socket before starting either copy loop.
++// The live threshold can grow in response to ACKs during the transfer.
++var initialOrder = flag.Int("lab-initial-reordering", 0, "check TCP reordering on both legs")
++
++func readOrder(c *net.TCPConn) (uint32, error) {
++	raw, err := c.SyscallConn()
++	if err != nil {
++		return 0, err
++	}
++	var inner error
++	var info [92]byte
++	err = raw.Control(func(fd uintptr) {
++		inner = getTCPOption(fd, syscall.TCP_INFO, info[:])
++	})
++	return binary.NativeEndian.Uint32(info[88:92]), errors.Join(err, inner)
++}
++
+@@ -183,0 +204,4 @@
++	if *initialOrder != 0 {
++		fmt.Printf("REORDER_END %d %d %d %d %d\n", upstream.RemoteAddr().(*net.TCPAddr).Port,
++			lan.dups, lan.events, wan.dups, wan.events)
++	}
+@@ -247,0 +272,14 @@
++	if *initialOrder != 0 {
++		lan, err := readOrder(client)
++		if err != nil {
++			return err
++		}
++		wan, err := readOrder(upstream)
++		if err != nil {
++			return err
++		}
++		fmt.Printf("REORDER_BEGIN %d %d %d\n", upstream.RemoteAddr().(*net.TCPAddr).Port, lan, wan)
++		if int(lan) != *initialOrder || int(wan) != *initialOrder {
++			return fmt.Errorf("unexpected initial TCP reordering: %d %d", lan, wan)
++		}
++	}

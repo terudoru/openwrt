@@ -1,0 +1,130 @@
+--- a/main.go
++++ b/main.go
+@@ -314,2 +314,78 @@
+-// Linux/amd64 tcp_info.tcpi_bytes_received. The guest probe asserts this offset.
+-func singleReceived(raw syscall.RawConn) (uint64, error) {
++// Use the relay's own WAN observations, never the simulated line rate or
++// server configuration. Outside the lab's RTT range, fall back to full size.
++var singleMargin = flag.Int("lab-single-margin", 0, "headroom above one RTT of received bytes (%)")
++
++const glideStart = 12 << 20
++
++type glideState struct {
++	window, low int
++	lastUS      int64
++	lastBytes   uint64
++}
++
++func (s *glideState) adjust(margin int, us int64, received uint64, rtt uint32) int {
++	defer func() { s.lastUS, s.lastBytes = us, received }()
++	if rtt < 1000 || rtt > 200000 {
++		return singleFull
++	}
++	if s.window < glideStart {
++		next := singleTarget(16, received, time.Duration(us)*time.Microsecond)
++		if next == singleFull {
++			return next
++		}
++		s.window = min(next, glideStart)
++		return s.window
++	}
++	// Measure at one window setting for six RTTs. Never shrink the window.
++	// If the stream isn't filling it, leave the receiver out of the way.
++	delta := received - s.lastBytes
++	flight := int(delta * uint64(rtt) / uint64(us-s.lastUS))
++	if flight*10 < s.window*6 {
++		s.low++
++		if s.low >= 3 {
++			return singleFull
++		}
++	} else {
++		s.low = 0
++	}
++	const unit = 64 << 10
++	want := (flight*(100+margin)/100 + unit - 1) / unit * unit
++	s.window = max(s.window, min(want, s.window+512<<10, singleFull))
++	return s.window
++}
++
++func singleGlide(raw syscall.RawConn, clamp func(int) error, start time.Time, stop <-chan struct{}, trace *strings.Builder) error {
++	fmt.Fprintf(trace, "SINGLE_BDP %d", *singleMargin)
++	state := glideState{window: singleStart}
++	wait := 8 * time.Millisecond
++	for state.window < singleFull {
++		select {
++		case <-stop:
++			return nil
++		case <-time.After(wait):
++		}
++		received, rtt, err := singleSample(raw)
++		if err != nil {
++			return err
++		}
++		us := time.Since(start).Microseconds()
++		old := state.window
++		next := state.adjust(*singleMargin, us, received, rtt)
++		if next != old {
++			if err := clamp(next); err != nil {
++				return err
++			}
++		}
++		fmt.Fprintf(trace, " %d:%d:%d:%d", us, received, rtt, next>>10)
++		if next == singleFull {
++			return nil
++		}
++		if next >= glideStart {
++			wait = 6 * time.Duration(rtt) * time.Microsecond
++		}
++	}
++	return nil
++}
++
++// Linux/amd64 TCP_INFO. The guest probe checks the RTT and byte offsets.
++func singleSample(raw syscall.RawConn) (uint64, uint32, error) {
+@@ -328 +404 @@
+-	return binary.NativeEndian.Uint64(buf[128:]), errors.Join(err, inner)
++	return binary.NativeEndian.Uint64(buf[128:]), binary.NativeEndian.Uint32(buf[68:]), errors.Join(err, inner)
+@@ -331,0 +408,3 @@
++	if *singleMargin != 0 {
++		return singleGlide(raw, clamp, start, stop, trace)
++	}
+@@ -339 +418 @@
+-		received, err := singleReceived(raw)
++		received, _, err := singleSample(raw)
+@@ -484,0 +564,3 @@
++	if *singleMargin != 0 && (*singleDivisor != 16 || (*singleMargin != 3 && *singleMargin != 6)) {
++		log.Fatal("invalid WAN window margin")
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,30 @@
++
++func TestGlide(t *testing.T) {
++	const mb = 1 << 20
++	for _, margin := range []int{3, 6} {
++		s := glideState{window: singleStart}
++		if s.adjust(margin, 10000, 12*mb, 15000) != singleStart+3*mb ||
++			s.adjust(margin, 400000, 160*mb, 15000) != glideStart {
++			t.Fatal("bad handoff")
++		}
++		want := glideStart + 384<<10
++		if margin == 6 {
++			want = glideStart + 512<<10
++		}
++		if got := s.adjust(margin, 490000, 232*mb, 15000); got != want {
++			t.Fatalf("got %d, want %d", got, want)
++		}
++		for i := 1; i <= 3; i++ {
++			if i == 3 {
++				want = singleFull
++			}
++			if got := s.adjust(margin, int64(490000+i*90000), 232*mb, 15000); got != want {
++				t.Fatal("failed to release underfilled window")
++			}
++		}
++	}
++	s := glideState{window: singleStart}
++	if s.adjust(3, 8000, 0, 0) != singleFull || s.adjust(6, 2000000, 0, 15000) != singleFull {
++		t.Fatal("invalid RTT or timeout")
++	}
++}

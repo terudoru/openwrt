@@ -1,0 +1,89 @@
+--- a/main.go
++++ b/main.go
+@@ -447,1 +447,1 @@
+-// Keep the group buffer fixed. Do not carry the experimental window into recovery.
++// The group uses a separate window. Recovery keeps the normal 32 MiB buffer.
+@@ -451,1 +451,1 @@
+-	if kib != 0 && size == 3840<<10 {
++	if kib != 0 && (size == 3840<<10 || (kib > 3200 && kib <= reserveKiB && size == reserveBuffer(kib))) {
+@@ -458,0 +459,9 @@
++
++const reserveKiB = 5504
++
++func reserveBuffer(kib int) int {
++	if kib <= 3200 {
++		return 3840 << 10
++	}
++	return (kib * 3 / 2) << 10
++}
+@@ -550,0 +560,1 @@
++	deep    bool
+@@ -556,0 +567,3 @@
++	deep := total*8 < 8500*us
++	double := limit == reserveKiB && w.deep && deep
++	w.deep = deep
+@@ -558,0 +572,3 @@
++		if double {
++			return min(w.current+256, limit)
++		}
+@@ -605,1 +621,1 @@
+-				if err := setWindowSize(c, 3840<<10, next); err != nil {
++				if err := setWindowSize(c, reserveBuffer(next), next); err != nil {
+@@ -769,1 +785,2 @@
+-	if *openingKiB != 0 && (*liftKiB != 3200 || (*openingKiB != 1536 && *openingKiB != 2432)) {
++	reserve := *liftKiB == reserveKiB && *checkUploads && *openingKiB == 1536
++	if *openingKiB != 0 && !reserve && (*liftKiB != 3200 || (*openingKiB != 1536 && *openingKiB != 2432)) {
+@@ -772,1 +789,1 @@
+-	if *liftKiB != 0 && (*clampKiB != 2432 || (*liftKiB != 2432 && *liftKiB != 2688 && *liftKiB != 3200)) {
++	if *liftKiB != 0 && (*clampKiB != 2432 || (!reserve && *liftKiB != 2432 && *liftKiB != 2688 && *liftKiB != 3200)) {
+--- a/main_test.go
++++ b/main_test.go
+@@ -495,0 +496,48 @@
++
++func TestReserveWindow(t *testing.T) {
++	w := liftWindow{current: 2432}
++	check := func(sum, low, high, want int) {
++		t.Helper()
++		w.current = w.next(reserveKiB, 250000, uint64(sum)*31250, uint64(low)*31250, uint64(high)*31250)
++		if w.current != want {
++			t.Fatalf("window is %d, want %d", w.current, want)
++		}
++	}
++	check(8500, 500, 1200, 2432)
++	check(8400, 500, 1200, 2560)
++	check(8400, 500, 1200, 2560)
++	check(9000, 500, 1200, 2560)
++	check(8300, 500, 1200, 2560)
++	check(8500, 500, 1200, 2688)
++	check(8400, 500, 1149, 2688)
++	check(8499, 500, 1150, 2688)
++	check(8499, 500, 1150, 2944)
++	for k := 2944; k < reserveKiB; k += 256 {
++		check(8000, 500, 1200, k)
++		check(8000, 500, 1200, k+256)
++	}
++	check(8000, 500, 1200, 5504)
++	check(8000, 500, 1200, 5504)
++	w = liftWindow{current: 5376}
++	check(8000, 500, 1200, 5376)
++	check(8000, 500, 1200, 5504)
++}
++
++func TestReserveBuffer(t *testing.T) {
++	c, _ := tcpPair(t)
++	for k := 2432; k <= reserveKiB; k += 128 {
++		want := 3840 << 10
++		if k > 3200 {
++			want = k * 1536
++		}
++		if reserveBuffer(k) != want || receiveWindow(want, k) != k<<10 {
++			t.Fatalf("unexpected buffer or clamp for %d KiB", k)
++		}
++		if err := setWindowSize(c, want, k); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := setWindowSize(c, 32<<20, 5504); err != nil || receiveWindow(32<<20, 5504) != 24<<20 {
++		t.Fatal("did not restore receive buffer and clamp", err)
++	}
++}

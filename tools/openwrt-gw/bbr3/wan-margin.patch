@@ -1,0 +1,79 @@
+--- a/net/ipv4/tcp_bbr.c
++++ b/net/ipv4/tcp_bbr.c
+@@ -430,0 +431,44 @@
++/* Isolated VM only. Select per active WAN socket. The passive LAN sockets
++ * keep the original bbr operations. Count only ProbeBW rate calculations.
++ */
++static struct tcp_congestion_ops lab_m[3] __read_mostly;
++static DEFINE_PER_CPU(unsigned long, lab_m0);
++static DEFINE_PER_CPU(unsigned long, lab_m1);
++static DEFINE_PER_CPU(unsigned long, lab_m2);
++
++static int lab_read_margin(char *buf, const struct kernel_param *kp)
++{
++	unsigned long a = 0, b = 0, c = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		a += READ_ONCE(per_cpu(lab_m0, cpu));
++		b += READ_ONCE(per_cpu(lab_m1, cpu));
++		c += READ_ONCE(per_cpu(lab_m2, cpu));
++	}
++	return scnprintf(buf, PAGE_SIZE, "%lu %lu %lu\n", a, b, c);
++}
++
++static const struct kernel_param_ops lab_ops = { .get = lab_read_margin };
++module_param_cb(lab_margin_stats, &lab_ops, NULL, 0400);
++
++static int lab_pacing_margin(struct sock *sk)
++{
++	const struct tcp_congestion_ops *ops = inet_csk(sk)->icsk_ca_ops;
++	const struct bbr *bbr = inet_csk_ca(sk);
++
++	if (bbr->mode != BBR_PROBE_BW)
++		return bbr_pacing_margin_percent;
++	if (ops == &lab_m[0]) {
++		this_cpu_inc(lab_m0);
++		return 0;
++	}
++	if (ops == &lab_m[2]) {
++		this_cpu_inc(lab_m2);
++		return 2;
++	}
++	if (ops == &lab_m[1])
++		this_cpu_inc(lab_m1);
++	return bbr_pacing_margin_percent;
++}
++
+@@ -437 +481 @@
+-				      bbr_pacing_margin_percent);
++				      lab_pacing_margin(sk));
+@@ -2378 +2422 @@
+-	int ret;
++	int i, ret;
+@@ -2385 +2429,19 @@
+-	return tcp_register_congestion_control(&tcp_bbr_cong_ops);
++	BUILD_BUG_ON(bbr_pacing_margin_percent != 1);
++	for (i = 0; i < ARRAY_SIZE(lab_m); i++) {
++		lab_m[i] = tcp_bbr_cong_ops;
++		snprintf(lab_m[i].name, TCP_CA_NAME_MAX, "bbr_m%d", i);
++	}
++	ret = tcp_register_congestion_control(&tcp_bbr_cong_ops);
++	if (ret)
++		return ret;
++	for (i = 0; i < ARRAY_SIZE(lab_m); i++) {
++		ret = tcp_register_congestion_control(&lab_m[i]);
++		if (ret)
++			goto undo;
++	}
++	return 0;
++undo:
++	while (i)
++		tcp_unregister_congestion_control(&lab_m[--i]);
++	tcp_unregister_congestion_control(&tcp_bbr_cong_ops);
++	return ret;
+@@ -2389,0 +2452,4 @@
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(lab_m); i++)
++		tcp_unregister_congestion_control(&lab_m[i]);

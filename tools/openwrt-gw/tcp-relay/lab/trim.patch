@@ -1,0 +1,65 @@
+--- a/main.go
++++ b/main.go
+@@ -715,0 +716 @@
++	w.fast = false
+@@ -744,0 +746,13 @@
++// VM only. After two consecutive fast samples, give back a single
++// 32 KiB step. Never block the normal growth path on a slower sample.
++var trim = flag.Int("lab-trim", -1, "reduce excess duplex receive credit after sustained throughput")
++
++func (w *liftWindow) trimReady(us, total uint64) bool {
++	if *trim != 1 || w.initial != 896 || w.current <= 2304 || total*8 < 9300*us {
++		w.fast = false
++		return false
++	}
++	w.fast = !w.fast
++	return !w.fast
++}
++
+@@ -745,0 +760 @@
++	fast    bool
+@@ -759,0 +775,4 @@
++	if w.trimReady(us, total) {
++		w.pending = false
++		return max(2304, w.current-32)
++	}
+@@ -1210,0 +1230,4 @@
++		if *rejoin != 1 || (*trim != 0 && *trim != 1) {
++			log.Fatal("invalid sustained throughput trial")
++		}
++		fmt.Printf("TRIM %d\n", *trim)
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,32 @@
++
++func TestTrim(t *testing.T) {
++	old, cut, early := *trim, *cruiseMbps, *earlyStep
++	defer func() { *trim, *cruiseMbps, *earlyStep = old, cut, early }()
++	*cruiseMbps, *earlyStep = 9250, true
++	const us = 250000
++	const at = 9300 * us / 8
++	for _, mode := range []int{0, 1} {
++		*trim = mode
++		for _, initial := range []int{896, 1536} {
++			w := liftWindow{initial: initial, current: 2368}
++			target := 2368
++			for tick, total := range []uint64{at, at - 1, at, at, at + 1, at, at, at} {
++				if mode == 1 && initial == 896 && (tick == 3 || tick == 5) {
++					target -= 32
++				}
++				w.current = w.next(3200, us, total, total/8, (total+7)/8)
++				if w.current != target {
++					t.Fatalf("mode %d initial %d tick %d got %d want %d", mode, initial, tick, w.current, target)
++				}
++			}
++			if initial == 896 {
++				if w.next(3200, us, 9200*us/8, 1150*us/8, 1150*us/8) != target+32 {
++					t.Fatal("balanced growth blocked")
++				}
++				if w.next(3200, us, 8000*us/8, 700*us/8, 1200*us/8) != target+128 {
++					t.Fatal("deep recovery blocked")
++				}
++			}
++		}
++	}
++}

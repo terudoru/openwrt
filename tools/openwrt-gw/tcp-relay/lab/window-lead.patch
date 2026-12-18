@@ -1,0 +1,68 @@
+--- a/main.go
++++ b/main.go
+@@ -744,0 +745,20 @@
++var windowLead = flag.Int("lab-window-lead", -1, "duplex ramp: 0 reference, 1 aggregate progress, 2 slowest download")
++
++// Advance the last 384 KiB without cutting existing credit or changing
++// the handoff target. Both paths coincide when the eight flows are even.
++func leadWindow(mode, standard int, least, total uint64) int {
++	var progress uint64
++	switch mode {
++	case 1:
++		progress = min(total, 128<<20)
++	case 2:
++		progress = min(least, 16<<20) * 8
++	default:
++		return standard
++	}
++	if progress <= 64<<20 {
++		return standard
++	}
++	return max(standard, 1792+int((progress-(64<<20))*6>>20))
++}
++
+@@ -775,0 +796 @@
++		next = leadWindow(*windowLead, next, least, total)
+@@ -1617,0 +1639,6 @@
++	if *windowLead != -1 {
++		if *windowLead < 0 || *windowLead > 2 || *frontGap != 1000 || *frontTimer != -1 {
++			log.Fatal("invalid duplex window lead")
++		}
++		fmt.Printf("WINDOW_LEAD %d\n", *windowLead)
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -1152,0 +1153,33 @@
++
++func TestWindowLead(t *testing.T) {
++	for _, tc := range []struct {
++		total, least                 uint64
++		standard, aggregate, slowest int
++	}{
++		{32 << 20, 4 << 20, 1664, 1664, 1664},
++		{64 << 20, 8 << 20, 1792, 1792, 1792},
++		{80 << 20, 8 << 20, 1856, 1888, 1856},
++		{96 << 20, 11 << 20, 1920, 1984, 1936},
++		{96 << 20, 12 << 20, 1920, 1984, 1984},
++		{128<<20 - 1, 16<<20 - 1, 2047, 2175, 2175},
++		{128 << 20, 12 << 20, 2048, 2176, 2048},
++		{128 << 20, 16 << 20, 2048, 2176, 2176},
++		{160 << 20, 16 << 20, 2176, 2176, 2176},
++	} {
++		base := min(2176, taperWindow(32, 256, 239999, tc.total))
++		if base != tc.standard {
++			t.Fatalf("reference at %d bytes: %d", tc.total, base)
++		}
++		for mode, want := range []int{base, tc.aggregate, tc.slowest} {
++			if got := leadWindow(mode, base, tc.least, tc.total); got != want {
++				t.Fatalf("mode %d at %d bytes: got %d, want %d", mode, tc.total, got, want)
++			}
++			if leadWindow(mode, 2176, tc.least, tc.total) != 2176 {
++				t.Fatal("handoff target changed")
++			}
++		}
++	}
++	if leadWindow(-1, 2048, 16<<20, 128<<20) != 2048 {
++		t.Fatal("disabled experiment changed window")
++	}
++}

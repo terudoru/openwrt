@@ -1,0 +1,88 @@
+--- a/main.go
++++ b/main.go
+@@ -664 +664 @@
+-			chosen = 896
++			chosen = *duplexFloor
+@@ -671 +671 @@
+-// Only the eight-download group with concurrent uploads starts at 896 KiB.
++// The duplex reference curve starts at 896 KiB.
+@@ -722,0 +723,21 @@
++}
++
++func (w *liftWindow) duplex() bool {
++	return w.initial == 896 || w.initial == 640
++}
++
++func (w *liftWindow) duplexOpening(us int64, total uint64) int {
++	var next int
++	if *tailRatio != 0 {
++		next = taperWindow(*pivotMiB, *tailRatio, us, total)
++	} else {
++		next = creditWindow(*creditRatio, us, total)
++	}
++	if *settleKiB != 0 {
++		next = min(next, *settleKiB)
++	}
++	// Earn 1 KiB per 32 KiB from the first byte. Rejoin the reference at 8 MiB.
++	if w.initial == 640 && total < 8<<20 && us < 240000 {
++		return w.initial + int(total>>15)
++	}
++	return next
+@@ -746,9 +767,2 @@
+-	if w.initial == 896 {
+-		if *tailRatio != 0 {
+-			next = taperWindow(*pivotMiB, *tailRatio, us, total)
+-		} else {
+-			next = creditWindow(*creditRatio, us, total)
+-		}
+-		if *settleKiB != 0 {
+-			next = min(next, *settleKiB)
+-		}
++	if w.duplex() {
++		next = w.duplexOpening(us, total)
+@@ -781,0 +796 @@
++var duplexFloor = flag.Int("lab-duplex-floor-kib", 896, "minimum opening window per download during concurrent uploads (KiB)")
+@@ -807 +822 @@
+-	duplex := w.initial == 896
++	duplex := w.duplex()
+@@ -1327,0 +1343,3 @@
++	if *duplexFloor != 896 && (*duplexFloor != 640 || *coast8 != 1) {
++		log.Fatal("invalid duplex opening floor")
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,34 @@
++
++func TestDuplexFloor(t *testing.T) {
++	pivot, tail, settle := *pivotMiB, *tailRatio, *settleKiB
++	defer func() { *pivotMiB, *tailRatio, *settleKiB = pivot, tail, settle }()
++	*pivotMiB, *tailRatio, *settleKiB = 32, 256, 2240
++	for _, initial := range []int{896, 640, 1536, 2432} {
++		w := liftWindow{initial: initial}
++		if w.duplex() != (initial == 896 || initial == 640) {
++			t.Fatalf("misclassified opening %d", initial)
++		}
++		if !w.duplex() {
++			continue
++		}
++		for _, test := range []struct {
++			us    int64
++			total uint64
++			want  int
++		}{
++			{0, 0, initial},
++			{1000, 4 << 20, min(initial+128, 896)},
++			{2000, 8<<20 - 1, min(initial+255, 896)},
++			{3000, 8 << 20, 896},
++			{5000, 12 << 20, 1024},
++			{9000, 16 << 20, 1152},
++			{20000, 32 << 20, 1664},
++			{40000, 40 << 20, 1696},
++			{240000, 4 << 20, 2240},
++		} {
++			if got := w.duplexOpening(test.us, test.total); got != test.want {
++				t.Fatalf("floor %d at %+v got %d", initial, test, got)
++			}
++		}
++	}
++}

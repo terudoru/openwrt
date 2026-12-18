@@ -1,0 +1,51 @@
+--- a/main.go
++++ b/main.go
+@@ -612,0 +613 @@
++var cruiseMbps = flag.Uint64("lab-cruise-mbps", 9250, "skip balanced duplex window growth at or above this measured rate")
+@@ -700 +701 @@
+-	if duplex && w.current < 2432 && !eligible && total*8 < 9250*us {
++	if duplex && w.current < 2432 && !eligible && total*8 < *cruiseMbps*us {
+@@ -1066,0 +1068,6 @@
++	if *tailRatio != 0 {
++		if *pivotMiB != 32 || *tailRatio != 256 || (*cruiseMbps != 9000 && *cruiseMbps != 9100 && *cruiseMbps != 9250) {
++			log.Fatal("invalid duplex growth threshold")
++		}
++		fmt.Printf("CRUISE %d\n", *cruiseMbps)
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -13,0 +14,34 @@
++func TestCruiseThreshold(t *testing.T) {
++	old, early := *cruiseMbps, *earlyStep
++	*earlyStep = true
++	defer func() { *cruiseMbps, *earlyStep = old, early }()
++	const us = 250000
++	for _, cut := range []uint64{9000, 9100, 9250} {
++		*cruiseMbps = cut
++		at := cut * us / 8
++		for _, tc := range []struct {
++			initial, current int
++			bytes            uint64
++			want             int
++		}{
++			{896, 2240, at - 1, 2272},
++			{896, 2240, at, 2240},
++			{896, 2240, at + 1, 2240},
++			{896, 2432, at - 1, 2432},
++			{1536, 2432, at - 1, 2432},
++		} {
++			w := liftWindow{initial: tc.initial, current: tc.current}
++			if got := w.next(3200, us, tc.bytes, tc.bytes/8, (tc.bytes+7)/8); got != tc.want {
++				t.Fatalf("threshold %d case %+v got %d", cut, tc, got)
++			}
++		}
++		// Once below the threshold, allow growth again, including fast recovery.
++		w := liftWindow{initial: 896, current: 2240}
++		w.current = w.next(3200, us, at, at/8, at/8)
++		w.current = w.next(3200, us, at-1, at/8-1, at/8)
++		if w.current != 2272 || w.next(3200, us, 8000*us/8, 700*us/8, 1200*us/8) != 2400 {
++			t.Fatal("did not resume window growth")
++		}
++	}
++}
++

@@ -1,0 +1,126 @@
+--- a/main.go
++++ b/main.go
+@@ -234,0 +235,89 @@
++// VM only. Share a short-lived send-buffer budget between bulk uploads.
++// The control runs the same reads and timer without locking the socket size.
++var txMiB = flag.Int("lab-tx-mib", -1, "send memory during upload startup (0 keeps autotuning)")
++
++func txShare(mib, active int) int {
++	if mib <= 0 || active < 8 {
++		return 0
++	}
++	return (mib * 1024 / active) << 10
++}
++
++func sendMemory(c *net.TCPConn, want int) (int, uint64, error) {
++	if want > 0 {
++		// Linux doubles the SO_SNDBUF request.
++		if err := c.SetWriteBuffer(want / 2); err != nil {
++			return 0, 0, err
++		}
++	}
++	raw, err := c.SyscallConn()
++	if err != nil {
++		return 0, 0, err
++	}
++	var got int
++	var inner error
++	var info [192]byte
++	err = raw.Control(func(fd uintptr) {
++		got, inner = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF)
++		if inner == nil {
++			inner = getTCPOption(fd, syscall.TCP_INFO, info[:])
++		}
++	})
++	if err = errors.Join(err, inner); err == nil && want != 0 && got != want {
++		err = fmt.Errorf("send buffer %d, want %d", got, want)
++	}
++	return got, binary.NativeEndian.Uint64(info[184:192]), err
++}
++
++func bufferedUpload(dst, src *net.TCPConn) error {
++	downloads.mu.Lock()
++	active := 0
++	for c := range downloads.clients {
++		n, err := received(c)
++		if err != nil {
++			downloads.mu.Unlock()
++			return err
++		}
++		if n >= 64<<10 {
++			active++
++		}
++	}
++	downloads.mu.Unlock()
++	before, _, err := sendMemory(dst, 0)
++	if err != nil {
++		return err
++	}
++	size := txShare(*txMiB, active)
++	initial, prior, err := sendMemory(dst, size)
++	if err != nil {
++		return err
++	}
++	start := monoUS()
++	finish := func() error {
++		held, limited, err := sendMemory(dst, 0)
++		if err != nil {
++			return err
++		}
++		// An explicit socket buffer disables autotuning. Expand it to the
++		// guest's tcp_wmem maximum; do not claim that the lock is cleared.
++		final := 0
++		if size > 0 {
++			final = 32 << 20
++		}
++		got, _, err := sendMemory(dst, final)
++		if err != nil {
++			return err
++		}
++		_, err = fmt.Printf("TXBUF %d %d %d %d %d %d %d %d %d\n", dst.RemoteAddr().(*net.TCPAddr).Port,
++			active, start, before, initial, monoUS(), held, got, limited-prior)
++		return err
++	}
++	done := make(chan error, 1)
++	timer := time.AfterFunc(250*time.Millisecond, func() { done <- finish() })
++	_, err = io.Copy(dst, src)
++	if timer.Stop() {
++		return errors.Join(err, finish())
++	}
++	return errors.Join(err, <-done)
++}
++
+@@ -258,0 +348,3 @@
++	if *txMiB >= 0 {
++		return bufferedUpload(dst, src)
++	}
+@@ -1026,0 +1119,6 @@
++	if *txMiB != -1 {
++		if *settleKiB != 2240 || *spreadMS != 0 || (*txMiB != 0 && *txMiB != 24 && *txMiB != 32) {
++			log.Fatal("invalid WAN send-buffer test")
++		}
++		fmt.Printf("TXPLAN %d\n", *txMiB)
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -13,0 +14,20 @@
++func TestWANSendMemory(t *testing.T) {
++	for _, tc := range []struct{ mib, active, kib int }{
++		{0, 16, 0}, {24, 0, 0}, {32, 7, 0}, {24, 8, 3072},
++		{24, 16, 1536}, {32, 12, 2730}, {32, 16, 2048},
++	} {
++		if got := txShare(tc.mib, tc.active); got != tc.kib<<10 {
++			t.Fatalf("share %+v: got %d", tc, got)
++		}
++	}
++	c, _ := tcpPair(t)
++	for _, size := range []int{1536 << 10, 4 << 20, 32 << 20} {
++		if got, _, err := sendMemory(c, size); err != nil || got != size {
++			t.Fatalf("send memory: got %d, want %d: %v", got, size, err)
++		}
++		if got, _, err := sendMemory(c, 0); err != nil || got != size {
++			t.Fatalf("readback: got %d, want %d: %v", got, size, err)
++		}
++	}
++}
++

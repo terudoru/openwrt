@@ -1,0 +1,77 @@
+--- a/main.go
++++ b/main.go
+@@ -463,1 +463,2 @@
+-var checkUploads = flag.Bool("lab-check-uploads", false, "skip the initial reduction when clients are uploading")
++var checkUploads = flag.Bool("lab-check-uploads", false, "select the initial window according to concurrent uploads")
++var riseKiB = flag.Int("lab-rise-kib", 0, "window increment per 10 ms with concurrent uploads")
+@@ -492,0 +494,3 @@
++		if *riseKiB != 0 {
++			chosen = 1408
++		}
+@@ -497,0 +502,12 @@
++// Only upload detection can select this starting window. The existing
++// download-only policy still follows its own byte thresholds.
++func riseWindow(current, step int, elapsed int64, least uint64) int {
++	if elapsed >= 240000 {
++		return 2432
++	}
++	if least < 2<<20 {
++		return current
++	}
++	return min(2432, current+step)
++}
++
+@@ -525,1 +541,5 @@
+-	if next := openingWindow(w.initial, us, least); next != w.current {
++	next := openingWindow(w.initial, us, least)
++	if w.initial == 1408 {
++		next = riseWindow(w.current, *riseKiB, us, least)
++	}
++	if next != w.current {
+@@ -765,0 +786,3 @@
++	if *riseKiB != 0 && (!*checkUploads || *openingKiB != 1536 || (*riseKiB != 64 && *riseKiB != 128 && *riseKiB != 256)) {
++		log.Fatal("invalid upload-aware opening step")
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -495,0 +496,40 @@
++
++func TestRiseWindow(t *testing.T) {
++	for _, step := range []int{64, 128, 256} {
++		if riseWindow(1408, step, 239999, 2<<20-1) != 1408 || riseWindow(1408, step, 240000, 0) != 2432 {
++			t.Fatal("wait or deadline failed")
++		}
++		current := 1408
++		for tick := 1; tick <= 17; tick++ {
++			current = riseWindow(current, step, int64(tick*10000), 2<<20)
++			if current != min(2432, 1408+tick*step) {
++				t.Fatalf("unexpected clamp at step %d tick %d", step, tick)
++			}
++		}
++	}
++}
++
++func TestRiseUploadDetection(t *testing.T) {
++	old := *riseKiB
++	*riseKiB = 64
++	defer func() { *riseKiB = old }()
++	var s downloadSet
++	client, other := tcpPair(t)
++	s.trackClient(other, true)
++	if got, err := s.chooseOpening(1536); err != nil || got != 1536 {
++		t.Fatal(got, err)
++	}
++	if _, err := client.Write(make([]byte, 64<<10)); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := io.ReadFull(other, make([]byte, 64<<10)); err != nil {
++		t.Fatal(err)
++	}
++	if got, err := s.chooseOpening(1536); err != nil || got != 1408 {
++		t.Fatal(got, err)
++	}
++	s.trackClient(other, false)
++	if got, err := s.chooseOpening(1536); err != nil || got != 1536 {
++		t.Fatal(got, err)
++	}
++}

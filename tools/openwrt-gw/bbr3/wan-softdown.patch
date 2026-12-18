@@ -1,0 +1,44 @@
+--- a/net/ipv4/tcp_bbr.c
++++ b/net/ipv4/tcp_bbr.c
+@@ -499,0 +500,23 @@
++/* Isolated WAN only. Count DOWN gain decisions independently of UP. */
++static bool lab_softdown_guard __read_mostly;
++module_param_named(lab_softdown_guard, lab_softdown_guard, bool, 0600);
++static DEFINE_PER_CPU(unsigned long, lab_softdown_total);
++static DEFINE_PER_CPU(unsigned long, lab_softdown_eligible);
++static DEFINE_PER_CPU(unsigned long, lab_softdown_changed);
++
++static int lab_read_softdown(char *buf, const struct kernel_param *kp)
++{
++	unsigned long total = 0, eligible = 0, changed = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		total += READ_ONCE(per_cpu(lab_softdown_total, cpu));
++		eligible += READ_ONCE(per_cpu(lab_softdown_eligible, cpu));
++		changed += READ_ONCE(per_cpu(lab_softdown_changed, cpu));
++	}
++	return scnprintf(buf, PAGE_SIZE, "%lu %lu %lu\n", total, eligible, changed);
++}
++
++static const struct kernel_param_ops lab_softdown_ops = { .get = lab_read_softdown };
++module_param_cb(lab_softdown_stats, &lab_softdown_ops, NULL, 0400);
++
+@@ -519 +542,16 @@
+-	return bbr_pacing_gain[phase];
++	if (phase == BBR_BW_PROBE_DOWN && inet_csk(sk)->icsk_ca_ops == &lab_m[1]) {
++		this_cpu_inc(lab_softdown_total);
++		srtt_us = tcp_sk(sk)->srtt_us >> 3;
++		/* Near the baseline RTT, release the last part of the queue
++		 * more slowly. Keep the usual drain under sustained delay.
++		 */
++		if (srtt_us && bbr->min_rtt_us && bbr->min_rtt_us != ~0U &&
++		    (srtt_us <= bbr->min_rtt_us || srtt_us - bbr->min_rtt_us < 750)) {
++			this_cpu_inc(lab_softdown_eligible);
++			if (READ_ONCE(lab_softdown_guard)) {
++				this_cpu_inc(lab_softdown_changed);
++				return BBR_UNIT * 96 / 100;
++			}
++		}
++	}
++	return bbr_pacing_gain[phase];

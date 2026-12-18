@@ -1,0 +1,126 @@
+--- a/main.go
++++ b/main.go
+@@ -293,0 +294,62 @@
++// For a single WAN stream, grow in 256 KiB steps based on bytes received.
++// At the first poll after two seconds release the clamp even for a slow peer.
++var singleDivisor = flag.Int("lab-single-divisor", 0, "received bytes per byte of WAN window growth")
++
++func singleTarget(divisor int, received uint64, elapsed time.Duration) int {
++	const unit = 256 << 10
++	// The slower profiles keep the initial 1:4 growth through 12 MiB.
++	var credit uint64
++	if divisor >= 16 {
++		fast := min(received, 12<<20)
++		credit = fast / 4
++		received -= fast
++	}
++	units := (credit + received/uint64(divisor)) / unit
++	if elapsed >= 2*time.Second || units >= (24<<20-singleStart)/unit {
++		return singleFull
++	}
++	return singleStart + int(units)*unit
++}
++
++// Linux/amd64 tcp_info.tcpi_bytes_received. The guest probe asserts this offset.
++func singleReceived(raw syscall.RawConn) (uint64, error) {
++	var buf [136]byte
++	n := uint32(len(buf))
++	var inner error
++	err := raw.Control(func(fd uintptr) {
++		_, _, errno := syscall.Syscall6(syscall.SYS_GETSOCKOPT, fd, syscall.IPPROTO_TCP, syscall.TCP_INFO,
++			uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&n)), 0)
++		if errno != 0 {
++			inner = errno
++		} else if n != uint32(len(buf)) {
++			inner = fmt.Errorf("short TCP_INFO: %d", n)
++		}
++	})
++	return binary.NativeEndian.Uint64(buf[128:]), errors.Join(err, inner)
++}
++
++func singleGrow(raw syscall.RawConn, clamp func(int) error, start time.Time, stop <-chan struct{}, trace *strings.Builder) error {
++	fmt.Fprintf(trace, "SINGLE_AUTO %d", *singleDivisor)
++	for current := singleStart; current < singleFull; {
++		select {
++		case <-stop:
++			return nil
++		case <-time.After(8 * time.Millisecond):
++		}
++		received, err := singleReceived(raw)
++		if err != nil {
++			return err
++		}
++		elapsed := time.Since(start)
++		target := singleTarget(*singleDivisor, received, elapsed)
++		if target != current {
++			if err := clamp(target); err != nil {
++				return err
++			}
++			current = target
++		}
++		fmt.Fprintf(trace, " %d:%d:%d", elapsed.Microseconds(), received, target>>10)
++	}
++	return nil
++}
++
+@@ -347,0 +410 @@
++	var trace strings.Builder
+@@ -348,0 +412,8 @@
++		if *singleDivisor != 0 {
++			err := singleGrow(raw, clamp, start, stop, &trace)
++			if err != nil {
++				upstream.Close()
++			}
++			done <- err
++			return
++		}
+@@ -372 +443,5 @@
+-	return errors.Join(err, <-done)
++	err = errors.Join(err, <-done)
++	if trace.Len() != 0 {
++		fmt.Println(trace.String())
++	}
++	return err
+@@ -396 +471 @@
+-	if *singleStep >= 0 {
++	if *singleStep >= 0 || *singleDivisor != 0 {
+@@ -409,0 +485,9 @@
++	switch *singleDivisor {
++	case 0:
++	case 4, 8, 16, 32:
++		if *singleStep != -1 {
++			log.Fatal("conflicting single-stream options")
++		}
++	default:
++		log.Fatal("invalid single-stream divisor")
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,27 @@
++
++func TestSingleTarget(t *testing.T) {
++	for _, d := range []int{4, 8} {
++		threshold := uint64(d) * (256 << 10)
++		if singleTarget(d, threshold-1, 0) != singleStart ||
++			singleTarget(d, threshold, 0) != singleStart+256<<10 ||
++			singleTarget(d, 89*threshold, 0) != 24<<20-256<<10 ||
++			singleTarget(d, 90*threshold, 0) != singleFull ||
++			singleTarget(d, 0, 2*time.Second-1) != singleStart ||
++			singleTarget(d, 0, 2*time.Second) != singleFull {
++			t.Fatalf("bad growth or release for divisor %d", d)
++		}
++	}
++	for _, d := range []int{16, 32} {
++		const split = 12 << 20
++		const pivot = singleStart + 3<<20
++		step := uint64(d) * (256 << 10)
++		if singleTarget(d, split-1, 0) != pivot-256<<10 ||
++			singleTarget(d, split, 0) != pivot ||
++			singleTarget(d, split+step-1, 0) != pivot ||
++			singleTarget(d, split+step, 0) != pivot+256<<10 ||
++			singleTarget(d, split+78*step, 0) != singleFull ||
++			singleTarget(d, split, 2*time.Second) != singleFull {
++			t.Fatalf("bad transition for divisor %d", d)
++		}
++	}
++}

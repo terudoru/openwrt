@@ -1,0 +1,276 @@
+#!/bin/sh /etc/rc.common
+
+START=95
+STOP=10
+USE_PROCD=1
+
+RELAY_STATE=/var/run/tcp-relay
+RELAY_NFT=/usr/share/nftables.d/chain-pre
+RELAY_TABLE=/usr/share/nftables.d/table-pre/30-tcp-relay.nft
+RELAY_LAN='iifname "br-lan"'
+RELAY_V4_EXCLUDE='10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4, 255.255.255.255'
+
+extra_command "run_relay" "Run under procd"
+
+relay_error() {
+	echo "tcp-relay: $*" >&2
+	return 1
+}
+
+relay_match() {
+	case "$1" in
+		*'
+'*) return 1 ;;
+	esac
+	printf '%s\n' "$1" | LC_ALL=C grep -qxE "$2"
+}
+
+relay_mac() {
+	if ! relay_match "$1" '([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}'; then
+		relay_invalid=1
+	elif [ "${2:-}" = exclude ]; then
+		relay_excluded_macs="${relay_excluded_macs:+$relay_excluded_macs, }$1"
+	else
+		relay_macs="${relay_macs:+$relay_macs, }$1"
+	fi
+}
+
+relay_ipv4() {
+	# nft validates octet ranges. Restrict the characters before rendering.
+	if relay_match "$1" '([0-9]{1,3}\.){3}[0-9]{1,3}'; then
+		relay_ipv4s="${relay_ipv4s:+$relay_ipv4s, }$1"
+	else
+		relay_invalid=1
+	fi
+}
+
+relay_exclude_ipv4() {
+	local octet='([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])'
+	if relay_match "$1" "($octet\.){3}$octet(/[0-9]|/[12][0-9]|/3[0-2])?"; then
+		relay_excluded_ipv4s="${relay_excluded_ipv4s:+$relay_excluded_ipv4s, }$1"
+	else
+		relay_invalid=1
+	fi
+}
+
+relay_iface() {
+	if relay_match "$1" '[a-zA-Z0-9_.-]{1,15}'; then
+		relay_ifaces="${relay_ifaces:+$relay_ifaces, }\"$1\""
+	else
+		relay_invalid=1
+	fi
+}
+
+relay_config() {
+	relay_macs=
+	relay_ipv4s=
+	relay_excluded_macs=
+	relay_excluded_ipv4s=
+	relay_ifaces=
+	relay_lan="$RELAY_LAN"
+	relay_invalid=0
+	config_load tcp-relay
+	config_get_bool relay_enabled main enabled 0
+	[ "$relay_enabled" = 1 ] || return 0
+	config_get_bool relay_all_clients main all_clients 0
+	config_get relay_port main port 18081
+	config_get relay_prefix main lan_ipv6_prefix ''
+	config_list_foreach main lan_iface relay_iface
+	config_list_foreach main exclude_mac relay_mac exclude
+	config_list_foreach main exclude_ipv4 relay_exclude_ipv4
+	if [ "$relay_all_clients" != 1 ]; then
+		config_list_foreach main client_mac relay_mac
+		config_list_foreach main client_ipv4 relay_ipv4
+	fi
+	[ "$relay_invalid" = 0 ] || { relay_error 'invalid client, exclusion, or LAN interface'; return 1; }
+	if [ -n "$relay_ifaces" ]; then
+		relay_lan="iifname { $relay_ifaces }"
+	fi
+	relay_match "$relay_port" '[1-9][0-9]{0,4}' &&
+		[ "$relay_port" -le 65535 ] || { relay_error 'invalid port'; return 1; }
+	relay_match "$relay_prefix" '[0-9A-Fa-f:]+/[0-9]{1,3}' &&
+		case "$relay_prefix" in *:*) true ;; *) false ;; esac ||
+		{ relay_error 'invalid IPv6 LAN prefix'; return 1; }
+}
+
+relay_render_all() {
+	local dir="$1" bypass4="$2" bypass6="$3" mac="" ipv4=""
+	if [ -n "$relay_excluded_macs" ]; then
+		mac=" ether saddr != { $relay_excluded_macs }"
+	fi
+	if [ -n "$relay_excluded_ipv4s" ]; then
+		ipv4=" ip saddr != { $relay_excluded_ipv4s }"
+	fi
+	# An IP exclusion is confined to IPv4. A MAC exclusion applies to
+	# both families, and both chains use the same ingress selectors.
+	{
+		printf '%s%s%s meta l4proto tcp ip daddr != { %s }%s fib daddr type != local counter redirect to :%s comment "tcp-relay"\n' \
+			"$relay_lan" "$mac" "$ipv4" "$RELAY_V4_EXCLUDE" "$bypass4" "$relay_port"
+		printf '%s%s meta l4proto tcp ip6 daddr != { ::1, fc00::/7, fe80::/10, ff00::/8, %s }%s fib daddr type != local counter redirect to :%s comment "tcp-relay"\n' \
+			"$relay_lan" "$mac" "$relay_prefix" "$bypass6" "$relay_port"
+	} > "$dir/dstnat.nft" || return 1
+	{
+		printf '%s%s%s meta nfproto ipv4 ct status dnat tcp dport %s counter accept comment "tcp-relay"\n' \
+			"$relay_lan" "$mac" "$ipv4" "$relay_port"
+		printf '%s%s meta nfproto ipv6 ct status dnat tcp dport %s counter accept comment "tcp-relay"\n' \
+			"$relay_lan" "$mac" "$relay_port"
+	} > "$dir/input.nft"
+}
+
+relay_render() {
+	local dir="$1" bypass4="" bypass6=""
+	# Standalone selector checks wrap these fragments in their own table.
+	# The live installation includes the named sets before the chains.
+	if [ "${2:-}" = with_bypass ]; then
+		bypass4=' ip daddr != @tcp_relay_bypass4'
+		bypass6=' ip6 daddr != @tcp_relay_bypass6'
+		cat > "$dir/table.nft" <<'EOF' || return 1
+set tcp_relay_bypass4 {
+	type ipv4_addr;
+	flags timeout;
+	size 4096;
+}
+set tcp_relay_bypass6 {
+	type ipv6_addr;
+	flags timeout;
+	size 4096;
+}
+EOF
+	fi
+	if [ "$relay_all_clients" = 1 ]; then
+		relay_render_all "$dir" "$bypass4" "$bypass6"
+		return
+	fi
+	{
+		if [ -n "$relay_macs" ]; then
+			printf '%s ether saddr { %s } meta l4proto tcp ip daddr != { %s }%s fib daddr type != local counter redirect to :%s comment "tcp-relay"\n' \
+				"$relay_lan" "$relay_macs" "$RELAY_V4_EXCLUDE" "$bypass4" "$relay_port"
+			printf '%s ether saddr { %s } meta l4proto tcp ip6 daddr != { ::1, fc00::/7, fe80::/10, ff00::/8, %s }%s fib daddr type != local counter redirect to :%s comment "tcp-relay"\n' \
+				"$relay_lan" "$relay_macs" "$relay_prefix" "$bypass6" "$relay_port"
+		fi
+		if [ -n "$relay_ipv4s" ]; then
+			printf '%s ip saddr { %s } meta l4proto tcp ip daddr != { %s }%s fib daddr type != local counter redirect to :%s comment "tcp-relay"\n' \
+				"$relay_lan" "$relay_ipv4s" "$RELAY_V4_EXCLUDE" "$bypass4" "$relay_port"
+		fi
+	} > "$dir/dstnat.nft" || return 1
+	{
+		if [ -n "$relay_macs" ]; then
+			printf '%s ether saddr { %s } ct status dnat tcp dport %s counter accept comment "tcp-relay"\n' \
+				"$relay_lan" "$relay_macs" "$relay_port"
+		fi
+		if [ -n "$relay_ipv4s" ]; then
+			printf '%s ip saddr { %s } ct status dnat tcp dport %s counter accept comment "tcp-relay"\n' \
+				"$relay_lan" "$relay_ipv4s" "$relay_port"
+		fi
+	} > "$dir/input.nft"
+}
+
+relay_remove() {
+	local chain rules
+	rm -f "$RELAY_NFT/dstnat/30-tcp-relay.nft" "$RELAY_NFT/input/30-tcp-relay.nft" "$RELAY_TABLE" || return 1
+	fw4 reload && return 0
+	# An unrelated broken include can block a full reload. Delete our own
+	# live rules by handle without disturbing the rest of the active ruleset.
+	{
+		flock -x 8 || return 1
+		for chain in dstnat input; do
+			rules="$(nft -a list chain inet fw4 "$chain" 2>/dev/null)" || continue
+			printf '%s\n' "$rules" | awk -v chain="$chain" \
+				'/comment "tcp-relay" # handle [0-9]+$/ { print "delete rule inet fw4", chain, "handle", $NF }'
+		done | nft -f -
+	} 8>/var/run/fw4.lock
+}
+
+relay_install() (
+	flock -x 9 || exit 1
+	[ -f "$RELAY_STATE/enabled" ] && kill -0 "$relay_pid" 2>/dev/null || exit 1
+	local chain
+	mkdir -p "${RELAY_TABLE%/*}" || exit 1
+	ln -sfn "$relay_run/table.nft" "$RELAY_TABLE" || exit 1
+	for chain in dstnat input; do
+		mkdir -p "$RELAY_NFT/$chain" || exit 1
+		# fw4 skips dangling includes. After a reboot /var/run is empty.
+		ln -sfn "$relay_run/$chain.nft" "$RELAY_NFT/$chain/30-tcp-relay.nft" || exit 1
+	done
+	fw4 check && fw4 reload
+) 9>"$RELAY_STATE/lock"
+
+relay_cleanup() {
+	(
+		flock -x 9 || exit 1
+		if [ "$(readlink "$RELAY_NFT/dstnat/30-tcp-relay.nft")" = "$relay_run/dstnat.nft" ] ||
+			[ "$(readlink "$RELAY_NFT/input/30-tcp-relay.nft")" = "$relay_run/input.nft" ] ||
+			[ "$(readlink "$RELAY_TABLE")" = "$relay_run/table.nft" ]; then
+			relay_remove
+		fi
+	) 9>"$RELAY_STATE/lock" || relay_error 'could not remove interception'
+	if [ -n "$relay_pid" ]; then
+		kill -TERM "$relay_pid" 2>/dev/null
+		wait "$relay_pid"
+	fi
+	rm -f "$relay_run/dstnat.nft" "$relay_run/input.nft" "$relay_run/table.nft" "$relay_run/ready"
+	rmdir "$relay_run"
+}
+
+run_relay() {
+	local relay_run relay_pid elapsed=0
+	# rc.common's procd helpers hold this descriptor while dispatching an
+	# action. Release it so stop/reload can run during the supervisor's wait.
+	exec 1000>&-
+	[ -f "$RELAY_STATE/enabled" ] || return 0
+	relay_config || return 1
+	[ "$relay_enabled" = 1 ] || return 0
+	relay_run="$(mktemp -d "$RELAY_STATE/run.XXXXXX")" || return 1
+	trap 'relay_cleanup' EXIT
+	trap 'exit 0' INT TERM
+	relay_render "$relay_run" with_bypass || exit 1
+	/usr/sbin/tcp-relay -listen ":$relay_port" -ready-file "$relay_run/ready" &
+	relay_pid=$!
+	while [ ! -e "$relay_run/ready" ]; do
+		kill -0 "$relay_pid" 2>/dev/null || exit 1
+		[ "$elapsed" -lt 5 ] || { relay_error 'listener did not become ready'; exit 1; }
+		elapsed=$((elapsed + 1))
+		sleep 1
+	done
+	relay_install || exit 1
+	wait "$relay_pid"
+	exit "$?"
+}
+
+start_service() {
+	relay_config || return 1
+	if [ "$relay_enabled" != 1 ] || { [ "$relay_all_clients" != 1 ] && [ -z "$relay_macs$relay_ipv4s" ]; }; then
+		stop_service
+		return
+	fi
+	mkdir -p "$RELAY_STATE" && touch "$RELAY_STATE/enabled" || return 1
+	procd_open_instance
+	procd_set_param command /etc/init.d/tcp-relay run_relay
+	procd_set_param file /etc/config/tcp-relay
+	procd_set_param respawn 3600 1 5
+	procd_set_param term_timeout 10
+	procd_set_param limits nofile="32768 32768"
+	procd_set_param stderr 1
+	procd_set_param stdout 1
+	procd_close_instance
+}
+
+stop_service() {
+	mkdir -p "$RELAY_STATE" || return 1
+	(
+		flock -x 9 || exit 1
+		rm -f "$RELAY_STATE/enabled" || exit 1
+		relay_remove
+	) 9>"$RELAY_STATE/lock" || relay_error 'could not remove interception'
+}
+
+disable() {
+	if [ -z "$IPKG_INSTROOT" ]; then
+		stop || stop_service || return 1
+	fi
+	rm -f "$IPKG_INSTROOT"/etc/rc.d/S??tcp-relay "$IPKG_INSTROOT"/etc/rc.d/K??tcp-relay
+}
+
+service_triggers() {
+	procd_add_reload_trigger tcp-relay
+}

@@ -1,0 +1,133 @@
+--- a/net/sched/sch_fq.c
++++ b/net/sched/sch_fq.c
+@@ -55,0 +56,2 @@
++	bool	lab_ack;
++	u32	lab_arrival;
+@@ -158,0 +161 @@
++	u64		lab_next, lab_in, lab_out;
+@@ -537,0 +541,121 @@
++/* Isolated VM only. One root fq on the guest's WAN, no per-flow ceiling.
++ * 0 is off, 1 observes, 20 and 40 request that many us between pure ACKs.
++ * Stop spreading a burst at eight intervals of extra scheduling delay.
++ */
++static unsigned int lab_ack_gap;
++module_param(lab_ack_gap, uint, 0600);
++
++static struct {
++	unsigned long map, native, scheduled, saturated, wait_ns;
++	unsigned long sent, short_in, short_out, late;
++} lab_acks;
++
++static int lab_ack_read(char *buf, const struct kernel_param *kp)
++{
++	/* Read between trials, after the synthetic transfers have drained. */
++	return scnprintf(buf, PAGE_SIZE, "%lu %lu %lu %lu %lu %lu %lu %lu %lu\n",
++			 READ_ONCE(lab_acks.map), READ_ONCE(lab_acks.native),
++			 READ_ONCE(lab_acks.scheduled), READ_ONCE(lab_acks.saturated),
++			 READ_ONCE(lab_acks.wait_ns), READ_ONCE(lab_acks.sent),
++			 READ_ONCE(lab_acks.short_in), READ_ONCE(lab_acks.short_out),
++			 READ_ONCE(lab_acks.late));
++}
++
++static const struct kernel_param_ops lab_ack_ops = { .get = lab_ack_read };
++module_param_cb(lab_ack_stats, &lab_ack_ops, NULL, 0400);
++
++/* Only the lab's native IPv6 and unfragmented IPIP packets. Exclude TCP
++ * payload and connection management. Leave other protocols untouched.
++ */
++static int lab_ack_path(const struct sk_buff *skb)
++{
++	struct ipv6hdr outer, *ip6;
++	struct tcphdr hdr, *tcp;
++	int off = skb_network_offset(skb);
++	int len, path = 6;
++
++	if (off < 0 || skb->protocol != htons(ETH_P_IPV6) || skb->len > 180)
++		return 0;
++	ip6 = skb_header_pointer(skb, off, sizeof(outer), &outer);
++	if (!ip6 || ip6->version != 6)
++		return 0;
++	len = ntohs(ip6->payload_len);
++	off += sizeof(outer);
++	if (len != skb->len - off)
++		return 0;
++	if (ip6->nexthdr == IPPROTO_IPIP) {
++		struct iphdr inner, *ip;
++
++		ip = skb_header_pointer(skb, off, sizeof(inner), &inner);
++		if (!ip || ip->version != 4 || ip->ihl < 5 ||
++		    ip->protocol != IPPROTO_TCP || ntohs(ip->tot_len) != len ||
++		    (ntohs(ip->frag_off) & 0x3fff))
++			return 0;
++		off += ip->ihl * 4;
++		len -= ip->ihl * 4;
++		path = 4;
++	} else if (ip6->nexthdr != IPPROTO_TCP) {
++		return 0;
++	}
++	tcp = skb_header_pointer(skb, off, sizeof(hdr), &hdr);
++	if (!tcp || tcp->doff < 5 || len != tcp->doff * 4 || !tcp->ack ||
++	    tcp->syn || tcp->rst || tcp->fin)
++		return 0;
++	return path;
++}
++
++static void lab_ack_enqueue(struct sk_buff *skb, struct Qdisc *sch, u64 now)
++{
++	struct fq_sched_data *q = qdisc_priv(sch);
++	struct fq_skb_cb *cb = fq_skb_cb(skb);
++	unsigned int us = READ_ONCE(lab_ack_gap);
++	u64 target, limit, gap;
++	int path;
++
++	cb->lab_ack = false;
++	if ((us != 1 && us != 20 && us != 40) || skb->len > 180 ||
++	    !net_eq(dev_net(qdisc_dev(sch)), &init_net) ||
++	    strcmp(qdisc_dev(sch)->name, "wan"))
++		return;
++	path = lab_ack_path(skb);
++	if (!path)
++		return;
++	cb->lab_ack = true;
++	cb->lab_arrival = (u32)now;
++	if (path == 4)
++		lab_acks.map++;
++	else
++		lab_acks.native++;
++	if (q->lab_in && now - q->lab_in < 10000)
++		lab_acks.short_in++;
++	q->lab_in = now;
++	if (us == 1)
++		return;
++	gap = (u64)us * NSEC_PER_USEC;
++	limit = now + 8 * gap;
++	target = min(q->lab_next, limit);
++	if (q->lab_next > limit)
++		lab_acks.saturated++;
++	if (target > now && target > cb->time_to_send) {
++		lab_acks.scheduled++;
++		lab_acks.wait_ns += target - now;
++		cb->time_to_send = target;
++	}
++	q->lab_next = max(now, target) + gap;
++}
++
++static void lab_ack_dequeue(struct sk_buff *skb, struct fq_sched_data *q)
++{
++	u64 now;
++
++	if (!fq_skb_cb(skb)->lab_ack)
++		return;
++	now = ktime_get_ns();
++	lab_acks.sent++;
++	if (q->lab_out && now - q->lab_out < 10000)
++		lab_acks.short_out++;
++	if ((u32)now - fq_skb_cb(skb)->lab_arrival > 100000)
++		lab_acks.late++;
++	q->lab_out = now;
++}
++
+@@ -567,0 +692 @@
++	lab_ack_enqueue(skb, sch, now);
+@@ -767,0 +893 @@
++	lab_ack_dequeue(skb, q);

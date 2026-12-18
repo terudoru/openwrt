@@ -1,0 +1,76 @@
+--- a/main.go
++++ b/main.go
+@@ -210,0 +211,29 @@
++var prefixKiB = flag.Int("lab-prefix-kib", -1, "upload prefix buffer in KiB, zero uses CopyN")
++
++// Only expose Write, so CopyBuffer cannot use TCPConn.ReadFrom for this prefix.
++type prefixWriter struct {
++	dst     io.Writer
++	writes  int
++	largest int
++}
++
++func (w *prefixWriter) Write(p []byte) (int, error) {
++	w.writes++
++	w.largest = max(w.largest, len(p))
++	return w.dst.Write(p)
++}
++
++func uploadPrefix(dst io.Writer, src io.Reader, kib int) (int64, int, int, error) {
++	const size = 1 << 20
++	if kib <= 0 {
++		n, err := io.CopyN(dst, src, size)
++		return n, 0, 0, err
++	}
++	w := prefixWriter{dst: dst}
++	n, err := io.CopyBuffer(&w, io.LimitReader(src, size), make([]byte, kib<<10))
++	if n < size && err == nil {
++		err = io.EOF
++	}
++	return n, w.writes, w.largest, err
++}
++
+@@ -213 +242 @@
+-	n, err := io.CopyN(dst, src, 1<<20)
++	n, writes, largest, err := uploadPrefix(dst, src, *prefixKiB)
+@@ -234,0 +264,4 @@
++	if *prefixKiB >= 0 {
++		fmt.Printf("PREFIX %d %d %d %d %d\n", dst.RemoteAddr().(*net.TCPAddr).Port,
++			*prefixKiB, n, writes, largest)
++	}
+@@ -931,0 +965,5 @@
++	if *prefixKiB != -1 {
++		if !*trace || (*prefixKiB != 0 && *prefixKiB != 16 && *prefixKiB != 64) {
++			log.Fatal("invalid initial upload buffer")
++		}
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -3,0 +4 @@
++	"bytes"
+@@ -631,0 +633,25 @@
++
++func TestUploadPrefix(t *testing.T) {
++	const size = 1 << 20
++	body := bytes.Repeat([]byte{0x2b, 0x1a, 0x04}, size/3+8)
++	for _, kib := range []int{0, 16, 64} {
++		for _, length := range []int{0, 8193, size - 1, size, size + 1} {
++			src := bytes.NewReader(body[:length])
++			var dst bytes.Buffer
++			n, writes, largest, err := uploadPrefix(&dst, src, kib)
++			want := min(length, size)
++			if n != int64(want) || !bytes.Equal(dst.Bytes(), body[:want]) || src.Len() != length-want {
++				t.Fatalf("prefix mismatch kib=%d length=%d", kib, length)
++			}
++			if (length < size && err != io.EOF) || (length >= size && err != nil) {
++				t.Fatalf("wrong EOF kib=%d length=%d err=%v", kib, length, err)
++			}
++			if kib > 0 && (writes != (want+kib*1024-1)/(kib*1024) || largest != min(want, kib*1024)) {
++				t.Fatal("unexpected buffered write distribution")
++			}
++			if kib == 0 && (writes != 0 || largest != 0) {
++				t.Fatal("default path used prefix buffer")
++			}
++		}
++	}
++}

@@ -1,0 +1,89 @@
+--- a/main.go
++++ b/main.go
+@@ -576,0 +577,29 @@
++// Only used in the isolated eight-download comparison. A zero margin
++// replays the reference policy using the same TCP_INFO snapshots.
++var groupMargin = flag.Int("lab-group-margin", 0, "aggregate flight headroom (%)")
++
++type flightPoint struct {
++	us    int64
++	total uint64
++}
++
++// Average two consecutive polls to span a full RTT on the test path.
++// Leave room for slower streams even when a faster one produces a burst.
++func groupFlight(current, reference, margin int, us int64, total uint64, rtt uint32, old flightPoint) int {
++	if margin == 0 || us >= 240000 {
++		return reference
++	}
++	if current < 1536 {
++		return min(1536, reference)
++	}
++	if rtt < 1000 || rtt > 200000 || old.us == 0 {
++		return max(current, reference)
++	}
++	perFlow := (total - old.total) * uint64(rtt) / uint64(us-old.us) / 8
++	const unit = 16 << 10
++	want := int((perFlow*uint64(100+margin)/100+unit-1)/unit) * 16
++	// Smooth the return to the reference size before the common deadline.
++	floor := 2432 - 128*int((240000-us+9999)/10000)
++	return min(2432, max(current, floor, min(want, current+128)))
++}
++
+@@ -584,0 +614 @@
++	rtt := ^uint32(0)
+@@ -586 +616,2 @@
+-		value, err := received(c)
++		value, srtt, err := flightSample(c)
++		rtt = min(rtt, srtt)
+@@ -597,0 +629,2 @@
++	next = groupFlight(w.current, next, *groupMargin, us, total, rtt, w.prior[0])
++	w.prior[0], w.prior[1] = w.prior[1], flightPoint{us, total}
+@@ -607 +640 @@
+-	fmt.Printf("OPENING %d %d %d %d %d %d %d\n", w.initial, tick, us, least, total, w.current, writes)
++	fmt.Printf("OPENING %d %d %d %d %d %d %d %d %d\n", w.initial, tick, us, least, total, w.current, writes, *groupMargin, rtt)
+@@ -618,0 +652 @@
++	prior   [2]flightPoint
+@@ -647,0 +682,5 @@
++	n, _, err := flightSample(c)
++	return n, err
++}
++
++func flightSample(c *net.TCPConn) (uint64, uint32, error) {
+@@ -650 +689 @@
+-		return 0, err
++		return 0, 0, err
+@@ -657 +696 @@
+-	return binary.NativeEndian.Uint64(info[128:]), errors.Join(err, inner)
++	return binary.NativeEndian.Uint64(info[128:]), binary.NativeEndian.Uint32(info[68:]), errors.Join(err, inner)
+@@ -931,0 +971,3 @@
++	if *groupMargin != 0 && (*groupMargin != 3 && *groupMargin != 12 || !*trace || *creditRatio != 32) {
++		log.Fatal("invalid group flight configuration")
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -559,0 +560,24 @@
++}
++
++func TestGroupFlight(t *testing.T) {
++	sample := flightPoint{us: 80000, total: 16 << 20}
++	for _, tc := range []struct {
++		current, reference, margin int
++		us                         int64
++		rtt                        uint32
++		want                       int
++	}{
++		{1536, 2112, 0, 100000, 15000, 2112}, // reference
++		{1360, 1700, 3, 100000, 15000, 1536},
++		{1536, 2112, 3, 100000, 15000, 1584}, // 16 MiB in 20ms => 1536 KiB/flow
++		{1536, 2112, 12, 100000, 15000, 1664},
++		{1904, 2112, 3, 100000, 15000, 1904},
++		{1536, 2112, 3, 100000, 0, 2112},
++		{1664, 2432, 3, 220000, 15000, 2176},
++		{2176, 2432, 12, 240000, 15000, 2432},
++	} {
++		got := groupFlight(tc.current, tc.reference, tc.margin, tc.us, 32<<20, tc.rtt, sample)
++		if got != tc.want {
++			t.Fatalf("%+v got %d", tc, got)
++		}
++	}

@@ -1,0 +1,60 @@
+--- a/main.go
++++ b/main.go
+@@ -782 +782 @@
+-var coast8 = flag.Int("lab-coast8", -1, "duplex receive window hold near line rate (0 off, 1 on)")
++var coast8 = flag.Int("lab-coast8", -1, "duplex hold at 9100 Mbit/s (1 normal, 5 reset after persistent slowdown)")
+@@ -785,0 +786,3 @@
++	ofoStep uint64
++	slow    bool
++	reset   bool
+@@ -810 +813 @@
+-	if duplex && *coast8 == 1 {
++	if duplex && *coast8 > 0 {
+@@ -819,0 +823,15 @@
++		}
++		// Back off once per slowdown. Require disorder on the second
++		// slow interval, using only the receiver's own TCP counters.
++		if *coast8 == 5 {
++			deep := total*8 < 8500*us
++			repeat := deep && w.slow
++			w.slow = deep
++			if total*8 >= 9100*us {
++				w.reset = false
++			}
++			if repeat && !w.reset && w.ofoStep >= 2048 && w.current > 2240 {
++				w.reset = true
++				w.even, w.pending = false, false
++				return 2240
++			}
+@@ -938,0 +957 @@
++	w.ofoStep = 0
+@@ -944,0 +964 @@
++		w.ofoStep += uint64(outOfOrder - w.ofo[c])
+@@ -1327 +1347 @@
+-		if (*coast8 != 0 && *coast8 != 1) || *liftKiB != 3200 || *flight8 != 2 || *rebound != 2 ||
++		if (*coast8 != 1 && *coast8 != 5) || *liftKiB != 3200 || *flight8 != 2 || *rebound != 2 ||
+--- a/main_test.go
++++ b/main_test.go
+@@ -47,0 +48,22 @@
++	}
++	*coast8 = 5
++	w = liftWindow{initial: 896, current: 2240, ofoStep: 2048}
++	check(8499, 2272, 0)
++	check(8500, 2304, 0)
++	check(8499, 2336, 0)
++	w.ofoStep = 2047
++	check(8499, 2368, 0)
++	w.ofoStep, w.pending, w.even = 2048, true, true
++	check(8499, 2240, 0)
++	check(8499, 2272, 0)
++	check(8499, 2304, 0)
++	check(9099, 2336, 0)
++	check(8499, 2368, 0)
++	check(8499, 2400, 0)
++	check(9100, 2400, 2)
++	check(8499, 2432, 0)
++	check(8499, 2240, 0)
++	for _, c := range []struct{ mode, initial int }{{1, 896}, {5, 1536}} {
++		*coast8 = c.mode
++		w = liftWindow{initial: c.initial, current: 3200, ofoStep: 8192, slow: true}
++		check(8000, 3200, 0)

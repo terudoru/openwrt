@@ -1,0 +1,119 @@
+--- a/main.go
++++ b/main.go
+@@ -730,0 +731,28 @@
++var staggerMS = flag.Int("lab-stagger-ms", 0, "milliseconds between adaptive duplex window updates")
++
++// Called with s.mu held. A departing connection invalidates the whole snapshot.
++// Wait in the sampler goroutine only, never under the membership lock.
++func (s *downloadSet) resizeGroup(w *liftWindow, gap time.Duration, apply func(*net.TCPConn), wait func(time.Duration)) bool {
++	var group [8]*net.TCPConn
++	if len(s.members) != len(group) || s.lift != w {
++		return false
++	}
++	n := 0
++	for c := range s.members {
++		group[n] = c
++		n++
++	}
++	for i, c := range group {
++		if i != 0 && gap > 0 {
++			s.mu.Unlock()
++			wait(gap)
++			s.mu.Lock()
++			if s.lift != w {
++				return false
++			}
++		}
++		apply(c)
++	}
++	return true
++}
++
+@@ -755,10 +783,27 @@
+-		w.checks++
+-		if next := w.next(*liftKiB, us, total, low, high); next != w.current {
+-			for c := range s.members {
+-				if err := setWindowSize(c, 3840<<10, next); err != nil {
+-					log.Fatal(err)
+-				}
+-				w.updates++
+-			}
+-			w.current = next
+-		}
++		if next := w.next(*liftKiB, us, total, low, high); next != w.current {
++			var trace strings.Builder
++			var gap time.Duration
++			if w.initial == 896 {
++				gap = time.Duration(*staggerMS) * time.Millisecond
++				fmt.Fprintf(&trace, "RESIZE %d %d", w.checks+1, next)
++			}
++			start := time.Now()
++			applied := s.resizeGroup(w, gap, func(c *net.TCPConn) {
++				if err := setWindowSize(c, 3840<<10, next); err != nil {
++					log.Fatal(err)
++				}
++				if w.initial == 896 {
++					fmt.Fprintf(&trace, " %d %d", c.RemoteAddr().(*net.TCPAddr).Port, time.Since(start).Microseconds())
++				}
++			}, time.Sleep)
++			if !applied {
++				fmt.Println("RESIZE_ABORT")
++				return
++			}
++			if w.initial == 896 {
++				fmt.Println(trace.String())
++			}
++			w.updates += 8
++			w.current = next
++		}
++		w.checks++
+@@ -769,1 +814,2 @@
+-	w.timer = time.AfterFunc(250*time.Millisecond, func() { s.sample(w) })
++	// Measure on the same cadence even when the eight writes span several ms.
++	w.timer = time.AfterFunc(time.Until(now.Add(250*time.Millisecond)), func() { s.sample(w) })
+@@ -1072,0 +1119,4 @@
++		if *cruiseMbps != 9250 || (*staggerMS != 0 && *staggerMS != 1 && *staggerMS != 3) {
++			log.Fatal("invalid staggered window trial")
++		}
++		fmt.Printf("STAGGER %d\n", *staggerMS)
+--- a/main_test.go
++++ b/main_test.go
+@@ -13,0 +14,38 @@
++func TestStaggerWindow(t *testing.T) {
++	for _, gap := range []time.Duration{0, time.Millisecond, 3 * time.Millisecond} {
++		for _, cancel := range []bool{false, true} {
++			w := &liftWindow{}
++			s := downloadSet{lift: w, members: make(map[*net.TCPConn]struct{})}
++			for i := 0; i < 8; i++ {
++				s.members[new(net.TCPConn)] = struct{}{}
++			}
++			seen := make(map[*net.TCPConn]bool)
++			waits := 0
++			s.mu.Lock()
++			ok := s.resizeGroup(w, gap, func(c *net.TCPConn) {
++				if _, member := s.members[c]; !member || seen[c] || s.lift != w {
++					t.Fatal("duplicate or stale socket")
++				}
++				seen[c] = true
++			}, func(d time.Duration) {
++				if d != gap || !s.mu.TryLock() {
++					t.Fatal("wrong delay or group lock held while waiting")
++				}
++				waits++
++				if cancel {
++					s.lift = &liftWindow{}
++				}
++				s.mu.Unlock()
++			})
++			s.mu.Unlock()
++			if cancel && gap > 0 {
++				if ok || waits != 1 || len(seen) != 1 {
++					t.Fatal("did not stop at group change")
++				}
++			} else if !ok || len(seen) != 8 || (gap == 0 && waits != 0) || (gap > 0 && waits != 7) {
++				t.Fatal("incomplete window update")
++			}
++		}
++	}
++}
++

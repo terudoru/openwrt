@@ -1,0 +1,37 @@
+--- a/main.go
++++ b/main.go
+@@ -429,1 +429,1 @@
+-		window := size * 3 / 4
++		window := receiveWindow(size, *clampKiB)
+@@ -438,0 +439,10 @@
++// Keep the group buffer fixed. Do not carry the experimental window into recovery.
++var clampKiB = flag.Int("lab-clamp-kib", 0, "WAN window clamp for the 3840 KiB group only")
++
++func receiveWindow(size, kib int) int {
++	if kib != 0 && size == 3840<<10 {
++		return kib << 10
++	}
++	return size * 3 / 4
++}
++
+@@ -555,0 +566,6 @@
++	if *clampKiB != 0 {
++		if *groupKiB != 3840 || *clampKiB < 2048 || *clampKiB > 3840 {
++			log.Fatal("invalid group window clamp")
++		}
++		fmt.Printf("CLAMP %d\n", *clampKiB)
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -323,0 +324,11 @@
++
++func TestReceiveWindow(t *testing.T) {
++	for _, kib := range []int{2304, 2432, 2560, 2880} {
++		if receiveWindow(3840<<10, kib) != kib<<10 || receiveWindow(32<<20, kib) != 24<<20 {
++			t.Fatalf("group or recovery window for %d KiB", kib)
++		}
++	}
++	if receiveWindow(3840<<10, 0) != 2880<<10 {
++		t.Fatal("changed default window")
++	}
++}

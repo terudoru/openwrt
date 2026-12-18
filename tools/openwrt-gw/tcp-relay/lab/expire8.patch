@@ -1,0 +1,110 @@
+--- a/main.go
++++ b/main.go
+@@ -1019,0 +1020,30 @@
++	ticks  int
++	low    map[int]bool
++}
++
++// Require several peers on the same plateau. Unrelated steady rates
++// can also appear while all the producers are busy.
++func samePlateau(stable map[int]uint64) map[int]uint64 {
++	group := make(map[int]uint64)
++	for p, speed := range stable {
++		matches := 0
++		for _, other := range stable {
++			if max(speed, other)*100 <= min(speed, other)*102 {
++				matches++
++			}
++		}
++		if matches >= 3 {
++			group[p] = speed
++		}
++	}
++	return group
++}
++
++// A socket below the old rate may never reach the usual growth threshold.
++// Abandon its override after two low samples. Bound even a flat plateau
++// to 20 sampler intervals, normally about five seconds.
++func (s *stableWindow) release(p int, speed, base uint64) bool {
++	low := speed*100 < base*85
++	release := s.ticks >= 20 || (low && s.low[p])
++	s.low[p] = low
++	return release
+@@ -1024,0 +1055 @@
++		s.ticks++
+@@ -1025,0 +1057,5 @@
++			if *active8 == 10 && s.limits[p] < 3200 && s.release(p, rates[p], base) {
++				s.limits[p] = 3200
++				changed = true
++				continue
++			}
+@@ -1052,0 +1089,7 @@
++	}
++	if *active8 == 10 {
++		stable = samePlateau(stable)
++		if len(stable) < 3 {
++			return false
++		}
++		s.low = make(map[int]bool)
+@@ -1197 +1240 @@
+-	if (*active8 == 8 || *active8 == 9) && w.initial == 896 {
++	if (*active8 >= 8 && *active8 <= 10) && w.initial == 896 {
+@@ -1802 +1845 @@
+-		if (*active8 < 0 || *active8 > 9) || *coast8 != 1 {
++		if (*active8 < 0 || *active8 > 10) || *coast8 != 1 {
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,52 @@
++
++func TestExpireWindow(t *testing.T) {
++	orig := *active8
++	defer func() { *active8 = orig }()
++	*active8 = 10
++	if len(samePlateau(map[int]uint64{1: 513490, 2: 686816})) != 0 {
++		t.Fatal("unrelated steady downloads")
++	}
++	if g := samePlateau(map[int]uint64{1: 400000, 2: 400000, 3: 408000, 4: 417000}); len(g) != 3 || g[4] != 0 {
++		t.Fatal(g)
++	}
++	var s stableWindow
++	rates := map[int]uint64{1: 400316, 2: 400000, 3: 400000, 4: 415889, 5: 1500000}
++	tick := func(want bool) {
++		t.Helper()
++		if s.adjust(rates, 3200, 7200000) != want {
++			t.Fatalf("unexpected update at %d: %v", s.ticks, s.limits)
++		}
++	}
++	for i := 1; i <= 4; i++ {
++		tick(i == 4)
++	}
++	if len(s.start) != 3 || s.limits[1] != 1024 || s.limits[4] != 3200 || s.limits[5] != 3200 {
++		t.Fatal(s.limits)
++	}
++	// First two samples from the stalled port in the earlier VM run.
++	rates[1], rates[2] = 321639, 339999
++	tick(false)
++	rates[1], rates[2] = 233792, 340000
++	tick(true)
++	if s.limits[1] != 3200 || s.limits[2] != 1024 {
++		t.Fatal(s.limits)
++	}
++	rates[2] = 339999
++	tick(false)
++	rates[2] = 440001
++	tick(true)
++	if s.limits[2] != 1152 {
++		t.Fatal(s.limits)
++	}
++	rates[2] = 400000
++	for i := 5; i < 20; i++ {
++		tick(false)
++	}
++	tick(true)
++	for _, v := range s.limits {
++		if v != 3200 {
++			t.Fatal(s.limits)
++		}
++	}
++	tick(false)
++}

@@ -1,0 +1,149 @@
+--- a/main.go
++++ b/main.go
+@@ -201,0 +202,3 @@
++	if *soloPolicy != "" {
++		defer downloads.scheduleQueue(upstream)()
++	}
+@@ -343,0 +347,4 @@
++	return setWANLowat(conn, *wanLowat)
++}
++
++func setWANLowat(conn *net.TCPConn, mark int) error {
+@@ -344,1 +351,1 @@
+-	if *wanLowat == 0 {
++	if mark == 0 {
+@@ -354,1 +361,1 @@
+-		sockErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, tcpNotSentLowat, *wanLowat)
++		sockErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, tcpNotSentLowat, mark)
+@@ -360,2 +367,2 @@
+-		if sockErr == nil && actual != *wanLowat {
+-			sockErr = fmt.Errorf("TCP_NOTSENT_LOWAT is %d, expected %d", actual, *wanLowat)
++		if sockErr == nil && actual != mark {
++			sockErr = fmt.Errorf("TCP_NOTSENT_LOWAT is %d, expected %d", actual, mark)
+@@ -648,0 +656,47 @@
++// In both arms inspect actual WAN payload once, independently of benchmark
++// timestamps, addresses and the requested workload. Only the auto arm changes it.
++var soloPolicy = flag.String("lab-solo-policy", "", "hold or auto")
++
++func (s *downloadSet) scheduleQueue(c *net.TCPConn) func() {
++	start := monoUS()
++	done := make(chan struct{})
++	timer := time.AfterFunc(300*time.Millisecond, func() {
++		defer close(done)
++		s.mu.Lock()
++		defer s.mu.Unlock()
++		_, _, tx, retry, err := unsentSample(c)
++		if err != nil || retry > tx {
++			log.Fatalf("invalid solo upload sample: %v", err)
++		}
++		mark, err := s.chooseQueue(c, tx-retry, *soloPolicy == "auto")
++		if err != nil {
++			log.Fatal(err)
++		}
++		fmt.Printf("SOLO %d %s %d %d %d %d %d\n", c.RemoteAddr().(*net.TCPAddr).Port,
++			*soloPolicy, start, monoUS(), tx-retry, len(s.members), mark)
++	})
++	return func() {
++		if !timer.Stop() {
++			<-done
++		}
++		s.mu.Lock()
++		defer s.mu.Unlock()
++		delete(s.short, c)
++	}
++}
++
++// Caller holds s.mu, which also serializes the first download and cleanup.
++func (s *downloadSet) chooseQueue(c *net.TCPConn, payload uint64, enabled bool) (int, error) {
++	if !enabled || payload < 1<<20 || len(s.members) != 0 {
++		return *wanLowat, nil
++	}
++	if err := setWANLowat(c, 64<<10); err != nil {
++		return 0, err
++	}
++	if s.short == nil {
++		s.short = make(map[*net.TCPConn]bool)
++	}
++	s.short[c] = true
++	return 64 << 10, nil
++}
++
+@@ -650,0 +705,1 @@
++	short                 map[*net.TCPConn]bool
+@@ -662,0 +718,7 @@
++		for c := range s.short {
++			if err := setWANLowat(c, *wanLowat); err != nil {
++				return err
++			}
++			delete(s.short, c)
++			fmt.Printf("RESTORE %d %d\n", c.RemoteAddr().(*net.TCPAddr).Port, monoUS())
++		}
+@@ -800,3 +862,13 @@
+-		lowat, queued, sent, retry, err := unsentSample(c)
+-		at := monoUS()
+-		if err != nil || lowat != *wanLowat || at < due || at-due > 25000 {
++		want := *wanLowat
++		if *soloPolicy != "" {
++			downloads.mu.Lock()
++			if downloads.short[c] {
++				want = 64 << 10
++			}
++		}
++		lowat, queued, sent, retry, err := unsentSample(c)
++		at := monoUS()
++		if *soloPolicy != "" {
++			downloads.mu.Unlock()
++		}
++		if err != nil || lowat != want || at < due || at-due > 25000 {
+@@ -851,0 +924,3 @@
++	if *soloPolicy != "" && ((*soloPolicy != "hold" && *soloPolicy != "auto") || *sampleEpoch == 0 || *wanLowat != 256<<10) {
++		log.Fatal("invalid solo upload policy")
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -610,0 +611,45 @@
++
++func TestSoloQueue(t *testing.T) {
++	old := *wanLowat
++	*wanLowat = 256 << 10
++	defer func() { *wanLowat = old }()
++	s := downloadSet{members: make(map[*net.TCPConn]struct{})}
++	up, down := tcpPair(t)
++	defer up.Close()
++	defer down.Close()
++	if err := configureWAN(up); err != nil {
++		t.Fatal(err)
++	}
++	check := func(want int) {
++		t.Helper()
++		have, _, _, _, err := unsentSample(up)
++		if err != nil || have != want || s.short[up] != (want == 64<<10) {
++			t.Fatal(have, want, err)
++		}
++	}
++	decide := func(n uint64, enabled bool, want int) {
++		t.Helper()
++		mark, err := s.chooseQueue(up, n, enabled)
++		if err != nil || mark != want {
++			t.Fatal(mark, err)
++		}
++		check(want)
++	}
++	decide(1<<20-1, true, 256<<10)
++	decide(1<<20, false, 256<<10)
++	decide(1<<20, true, 64<<10)
++	if err := s.change(down, true, 3840, setReceiveSize); err != nil {
++		t.Fatal(err)
++	}
++	check(256 << 10)
++	decide(1<<20, true, 256<<10)
++	if err := s.change(down, false, 3840, setReceiveSize); err != nil {
++		t.Fatal(err)
++	}
++	decide(1<<20, true, 64<<10)
++	stop := s.scheduleQueue(up)
++	stop()
++	if len(s.short) != 0 {
++		t.Fatal("closed upload still tracked")
++	}
++}

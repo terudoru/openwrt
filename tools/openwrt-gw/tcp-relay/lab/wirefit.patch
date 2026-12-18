@@ -1,0 +1,6 @@
+--- a/main.go
++++ b/main.go
+@@ -1293 +1293,2 @@
+-			*openingMS != 2 || *settleKiB != 2240 || *tailRatio != 256 || *pivotMiB != 32 || *cruiseMbps != 9250 {
++			*openingMS != 2 || *settleKiB != 2240 || *tailRatio != 256 || *pivotMiB != 32 ||
++			(*cruiseMbps != 9250 && !(*cruiseMbps == 9100 && *marginCC == "bbr_m1" && *inletEarly && *inlet == 2048 && *guard8 == 0)) {

@@ -1,0 +1,41 @@
+--- a/main.go
++++ b/main.go
+@@ -17,0 +18 @@
++	"runtime"
+@@ -894,0 +896,27 @@
++// The observer never blocks a forwarding goroutine. Report only on shutdown.
++func traceWorkers(epoch int64) func() {
++	initial := runtime.GOMAXPROCS(0)
++	var stamps [30]int64
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		for i := range stamps {
++			due := epoch + int64(i+1)*5000
++			now := monoUS()
++			for now < due {
++				time.Sleep(time.Duration(due-now) * time.Microsecond)
++				now = monoUS()
++			}
++			stamps[i] = now
++		}
++	}()
++	return func() {
++		<-done
++		fmt.Printf("WORKERS %d %d %d", initial, runtime.GOMAXPROCS(0), epoch)
++		for _, stamp := range stamps {
++			fmt.Printf(" %d", stamp)
++		}
++		fmt.Println()
++	}
++}
++
+@@ -901,0 +930 @@
++	trace := flag.Bool("lab-worker-trace", false, "record relay timer wake-ups")
+@@ -902,0 +932,6 @@
++	if *trace {
++		if *sampleEpoch <= 0 || *spreadMS != 0 {
++			log.Fatal("worker timing requires the no-wait test")
++		}
++		defer traceWorkers(*sampleEpoch)()
++	}

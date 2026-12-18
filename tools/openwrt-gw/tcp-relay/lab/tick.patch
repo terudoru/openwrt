@@ -1,0 +1,10 @@
+--- a/main.go
++++ b/main.go
+@@ -1043 +1043,3 @@
+-	if *openingMS != 2 && *openingMS != 5 && *openingMS != 10 {
++	oneMS := *openingMS == 1 && *settleKiB == 2240 && *pivotMiB == 32 &&
++		*tailRatio == 256 && *cruiseMbps == 9250
++	if !oneMS && *openingMS != 2 && *openingMS != 5 && *openingMS != 10 {
+@@ -1054 +1056 @@
+-		if *openingMS != 2 || !*softStep || !*earlyStep || (*settleKiB != 2432 && *settleKiB != 2336 && *settleKiB != 2240) {
++		if (!oneMS && *openingMS != 2) || !*softStep || !*earlyStep || (*settleKiB != 2432 && *settleKiB != 2336 && *settleKiB != 2240) {

@@ -1,0 +1,103 @@
+--- a/main.go
++++ b/main.go
+@@ -287,0 +288,70 @@
++// VM only. Count pending WAN dials as well as established connections.
++var (
++	rampKiB  = flag.Int("lab-ramp-kib", 0, "temporary WAN receive buffer in KiB")
++	rampMS   = flag.Int("lab-ramp-ms", 0, "duration before expanding the WAN buffer")
++	inFlight atomic.Int64
++	limited  atomic.Int64
++	expanded atomic.Int64
++)
++
++func validRamp(kib, ms int) bool {
++	return (kib == 0 && ms == 0) || (kib >= 512 && kib <= 8192 && ms >= 50 && ms <= 1500)
++}
++
++func rampNeeded(kib int, active int64) bool {
++	return kib > 0 && active >= 8
++}
++
++// SO_RCVBUF is doubled by Linux and disables receive autotuning on this socket.
++// Set the window separately, since autotuning no longer grows it for us.
++func setReceiveSize(conn *net.TCPConn, size int) error {
++	raw, err := conn.SyscallConn()
++	if err != nil {
++		return err
++	}
++	var inner error
++	err = raw.Control(func(fd uintptr) {
++		set := func(level, opt, request, want int) {
++			if inner != nil {
++				return
++			}
++			inner = syscall.SetsockoptInt(int(fd), level, opt, request)
++			if inner != nil {
++				return
++			}
++			var got int
++			got, inner = syscall.GetsockoptInt(int(fd), level, opt)
++			if inner == nil && got != want {
++				inner = fmt.Errorf("socket option %d/%d is %d, want %d", level, opt, got, want)
++			}
++		}
++		set(syscall.SOL_SOCKET, syscall.SO_RCVBUF, size/2, size)
++		window := size * 3 / 4
++		set(syscall.IPPROTO_TCP, syscall.TCP_WINDOW_CLAMP, window, window)
++	})
++	return errors.Join(err, inner)
++}
++
++func rampRelay(client, upstream *net.TCPConn) error {
++	if err := setReceiveSize(upstream, *rampKiB*1024); err != nil {
++		upstream.Close()
++		return err
++	}
++	limited.Add(1)
++	done := make(chan error, 1)
++	timer := time.AfterFunc(time.Duration(*rampMS)*time.Millisecond, func() {
++		err := setReceiveSize(upstream, 32<<20)
++		if err == nil {
++			expanded.Add(1)
++		}
++		done <- err
++	})
++	err := relay(client, upstream)
++	if !timer.Stop() {
++		if e := <-done; !errors.Is(e, net.ErrClosed) {
++			err = errors.Join(err, e)
++		}
++	}
++	return err
++}
++
+@@ -288,0 +359,2 @@
++	inFlight.Add(1)
++	defer inFlight.Add(-1)
+@@ -307,0 +380,3 @@
++	}
++	if rampNeeded(*rampKiB, inFlight.Load()) {
++		return rampRelay(client, tcp)
+@@ -319,0 +395,8 @@
++	if !validRamp(*rampKiB, *rampMS) {
++		log.Fatal("invalid receive ramp")
++	}
++	if *rampKiB != 0 {
++		defer func() {
++			fmt.Printf("RAMP %d %d %d %d %d\n", *rampKiB, *rampMS, limited.Load(), expanded.Load(), inFlight.Load())
++		}()
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,11 @@
++
++func TestRampPolicy(t *testing.T) {
++	if !validRamp(0, 0) || !validRamp(4096, 350) || validRamp(4096, 0) ||
++		validRamp(0, 350) || validRamp(-1, 50) || validRamp(8193, 50) || validRamp(1024, 1501) {
++		t.Fatal("invalid receive ramp bounds")
++	}
++	if rampNeeded(0, 16) || rampNeeded(4096, 1) || rampNeeded(4096, 7) ||
++		!rampNeeded(4096, 8) || !rampNeeded(4096, 16) {
++		t.Fatal("unexpected receive ramp threshold")
++	}
++}

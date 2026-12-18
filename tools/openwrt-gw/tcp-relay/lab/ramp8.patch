@@ -1,0 +1,60 @@
+--- a/main.go
++++ b/main.go
+@@ -624,0 +625,15 @@
++var downloadRatio = flag.Int("lab-download-ratio", 0, "KiB received per KiB of extra download-only window (0 keeps the slowest-flow steps)")
++
++// Once eight downloads have delivered 16 MiB in total, grant all eight
++// a little more room on each tick. Keep the original deadline and ceiling.
++func downloadWindow(elapsed int64, total uint64, ratio int) int {
++	if elapsed >= 240000 {
++		return 2432
++	}
++	if total <= 16<<20 {
++		return 1536
++	}
++	earned := (total - 16<<20) / (uint64(ratio) << 10)
++	return 1536 + int(min(earned, 896))
++}
++
+@@ -652,0 +668,3 @@
++	if w.initial == 1536 && *downloadRatio != 0 {
++		next = downloadWindow(us, total, *downloadRatio)
++	}
+@@ -1073,0 +1092,9 @@
++	if *downloadRatio != 0 {
++		if (*downloadRatio != 64 && *downloadRatio != 96) || *openingKiB != 1536 || !*checkUploads ||
++			*openingMS != 2 || *settleKiB != 2240 || *tailRatio != 256 || *pivotMiB != 32 || *cruiseMbps != 9250 {
++			log.Fatal("invalid download growth settings")
++		}
++	}
++	if *tailRatio != 0 {
++		fmt.Printf("DOWNLOAD_RATIO %d\n", *downloadRatio)
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,25 @@
++
++func TestDownloadWindow(t *testing.T) {
++	for _, ratio := range []int{64, 96} {
++		start, step := uint64(16<<20), uint64(ratio<<10)
++		for _, tc := range []struct {
++			us    int64
++			total uint64
++			want  int
++		}{
++			{2000, 0, 1536},
++			{72000, start + step - 1, 1536},
++			{72000, start + step, 1537},
++			{120000, start + 448*step, 1984},
++			{150000, start + 896*step - 1, 2431},
++			{150000, start + 896*step, 2432},
++			{160000, 512 << 20, 2432},
++			{239999, start, 1536},
++			{240000, start, 2432},
++		} {
++			if got := downloadWindow(tc.us, tc.total, ratio); got != tc.want {
++				t.Fatalf("ratio %d at %d us / %d bytes: got %d, want %d", ratio, tc.us, tc.total, got, tc.want)
++			}
++		}
++	}
++}

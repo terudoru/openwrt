@@ -1,0 +1,77 @@
+--- a/main.go
++++ b/main.go
+@@ -589 +589 @@
+-			chosen = 896
++			chosen = *entryKiB
+@@ -596 +596 @@
+-// Only the eight-download group with concurrent uploads starts at 896 KiB.
++// The reference duplex curve starts at 896 KiB.
+@@ -632,0 +633,18 @@
++}
++
++// VM only. Narrow the first duplex window, then converge to the
++// reference curve between 8 MiB and 32 MiB of aggregate delivery.
++var entryKiB = flag.Int("lab-entry-kib", 896, "initial window for eight concurrent downloads during upload")
++
++func (w *liftWindow) duplex() bool {
++	return w.initial == 896 || w.initial == 640
++}
++
++func entryWindow(initial, base int, us int64, total uint64) int {
++	if initial == 896 || total >= 32<<20 || us >= 240000 {
++		return base
++	}
++	if total <= 8<<20 {
++		return initial
++	}
++	return base - (896 - initial) + int((total-8<<20)/(96<<10))
+@@ -669 +687 @@
+-	if w.initial == 896 {
++	if w.duplex() {
+@@ -672 +690 @@
+-			next = rescueWindow(next, *rescueMS, us)
++			next = entryWindow(w.initial, next, us, total)
+@@ -682 +700 @@
+-		if w.initial == 896 && next == 2240 {
++		if w.duplex() && next == 2240 {
+@@ -722 +740 @@
+-	duplex := w.initial == 896
++	duplex := w.duplex()
+@@ -810 +828 @@
+-			if w.initial == 896 {
++			if w.duplex() {
+@@ -819 +837 @@
+-				if w.initial == 896 {
++				if w.duplex() {
+@@ -827 +845 @@
+-			if w.initial == 896 {
++			if w.duplex() {
+@@ -1147 +1165 @@
+-		if *staggerMS != 0 || (*rescueMS != 0 && *rescueMS != 32 && *rescueMS != 64) {
++		if *staggerMS != 0 || *rescueMS != 0 || (*entryKiB != 640 && *entryKiB != 896) {
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,23 @@
++
++func TestEntryWindow(t *testing.T) {
++	for _, start := range []int{640, 896} {
++		w := &liftWindow{initial: start}
++		if !w.duplex() || (&liftWindow{initial: 1536}).duplex() {
++			t.Fatal("incorrect opening group")
++		}
++		prev := start
++		for total := uint64(0); total <= 40<<20; total += 4096 {
++			base := taperWindow(32, 256, 50000, total)
++			got := entryWindow(start, base, 50000, total)
++			if got < prev || got > base || (total <= 8<<20 && got != start) ||
++				((start == 896 || total >= 32<<20) && got != base) ||
++				entryWindow(start, 2240, 240000, total) != 2240 {
++				t.Fatalf("entry %d at %d bytes gave %d", start, total, got)
++			}
++			prev = got
++		}
++	}
++	if entryWindow(640, 1280, 100000, 20<<20) != 1152 {
++		t.Fatal("incorrect opening midpoint")
++	}
++}

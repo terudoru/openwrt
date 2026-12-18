@@ -1,0 +1,108 @@
+--- a/main.go
++++ b/main.go
+@@ -758,0 +759,51 @@
++// Only the isolated test image uses the probe's shared CLOCK_MONOTONIC epoch.
++var sampleEpoch = flag.Int64("lab-epoch-us", 0, "probe epoch in microseconds")
++var sampleLong = flag.Bool("lab-long", false, "also measure at nine seconds")
++
++func monoUS() int64 {
++	var ts syscall.Timespec
++	if _, _, errno := syscall.Syscall(syscall.SYS_CLOCK_GETTIME, 1, uintptr(unsafe.Pointer(&ts)), 0); errno != 0 {
++		log.Fatal(errno)
++	}
++	return ts.Nano() / 1000
++}
++
++func unsentSample(c *net.TCPConn) (int, uint32, uint64, uint64, error) {
++	raw, err := c.SyscallConn()
++	if err != nil {
++		return 0, 0, 0, 0, err
++	}
++	var info [216]byte
++	var lowat int
++	var inner error
++	err = raw.Control(func(fd uintptr) {
++		lowat, inner = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_TCP, 25)
++		if inner == nil {
++			inner = getTCPOption(fd, syscall.TCP_INFO, info[:])
++		}
++	})
++	return lowat, binary.NativeEndian.Uint32(info[144:148]), binary.NativeEndian.Uint64(info[200:208]),
++		binary.NativeEndian.Uint64(info[208:216]), errors.Join(err, inner)
++}
++
++// Read all WAN sockets at the same instants, even when splice is blocked.
++func observeWAN(c *net.TCPConn, done chan<- struct{}) {
++	defer close(done)
++	for _, ms := range []int64{500, 2000, 9000} {
++		if ms == 9000 && !*sampleLong {
++			break
++		}
++		due := *sampleEpoch + ms*1000
++		for now := monoUS(); now < due; now = monoUS() {
++			time.Sleep(time.Duration(due-now) * time.Microsecond)
++		}
++		lowat, queued, sent, retry, err := unsentSample(c)
++		at := monoUS()
++		if err != nil || lowat != *wanLowat || at < due || at-due > 25000 {
++			log.Fatalf("WAN sample: lowat=%d lag=%d err=%v", lowat, at-due, err)
++		}
++		fmt.Printf("UNSENT %d %d %d %d %d %d %d %d\n", c.RemoteAddr().(*net.TCPAddr).Port,
++			*sampleEpoch, ms, at, lowat, queued, sent, retry)
++	}
++}
++
+@@ -781,0 +833,5 @@
++	if *sampleEpoch > 0 {
++		done := make(chan struct{})
++		go observeWAN(tcp, done)
++		defer func() { <-done }()
++	}
+@@ -795,0 +852,12 @@
++	if *sampleEpoch != 0 {
++		if *sampleEpoch < 0 || !*softStep || !*earlyStep {
++			log.Fatal("invalid WAN observation options")
++		}
++		switch *wanLowat {
++		case 16 << 10, 64 << 10, 256 << 10, 1024 << 10:
++		default:
++			log.Fatal("invalid WAN low-water mark")
++		}
++	} else if *sampleLong {
++		log.Fatal("missing probe epoch")
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -578,0 +579,32 @@
++
++func TestUnsent(t *testing.T) {
++	old := *wanLowat
++	defer func() { *wanLowat = old }()
++	a, b := tcpPair(t)
++	defer a.Close()
++	defer b.Close()
++	before, _, _, _, err := unsentSample(b)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for i, kib := range []int{16, 64, 256, 1024} {
++		*wanLowat = kib << 10
++		if err := configureWAN(a); err != nil {
++			t.Fatal(err)
++		}
++		buf := make([]byte, 4096)
++		if _, err := a.Write(buf); err != nil {
++			t.Fatal(err)
++		}
++		if _, err := io.ReadFull(b, buf); err != nil {
++			t.Fatal(err)
++		}
++		mark, q, sent, retry, err := unsentSample(a)
++		if err != nil || mark != *wanLowat || q != 0 || sent-retry != uint64(i+1)*4096 {
++			t.Fatal(mark, q, sent, retry, err)
++		}
++		if other, _, _, _, err := unsentSample(b); err != nil || other != before {
++			t.Fatal(other, before, err)
++		}
++	}
++}

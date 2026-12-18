@@ -1,0 +1,109 @@
+--- a/main.go
++++ b/main.go
+@@ -287,0 +288,87 @@
++// Single-download VM only. Use a fixed WAN receive buffer to isolate window growth.
++var singleStep = flag.Int("lab-single-step-kib", -1, "WAN growth per 16 ms in KiB (-1 automatic, 0 full)")
++
++const singleStart = 1536 << 10
++const singleFull = 32 << 20
++
++func singleSteps(kib int) int {
++	switch kib {
++	case 512, 1536:
++		return (24<<20 - singleStart) / (kib << 10)
++	default:
++		return 0
++	}
++}
++
++func singleRelay(client, upstream *net.TCPConn) error {
++	raw, err := upstream.SyscallConn()
++	if err != nil {
++		upstream.Close()
++		return err
++	}
++	// Verify both the buffer size and every clamp on this connection.
++	set := func(level, opt, request, want int) error {
++		var got int
++		var inner error
++		err := raw.Control(func(fd uintptr) {
++			if inner = syscall.SetsockoptInt(int(fd), level, opt, request); inner != nil {
++				return
++			}
++			got, inner = syscall.GetsockoptInt(int(fd), level, opt)
++			if inner == nil && got != want {
++				inner = fmt.Errorf("option %d/%d is %d, expected %d", level, opt, got, want)
++			}
++		})
++		return errors.Join(err, inner)
++	}
++	clamp := func(size int) error {
++		return set(syscall.IPPROTO_TCP, syscall.TCP_WINDOW_CLAMP, size, size)
++	}
++	// Linux doubles SO_RCVBUF. An explicit buffer prevents autotuning from
++	// overwriting the clamp while we compare immediate and gradual growth.
++	if err := set(syscall.SOL_SOCKET, syscall.SO_RCVBUF, singleFull/2, singleFull); err != nil {
++		upstream.Close()
++		return err
++	}
++	if *singleStep == 0 {
++		if err := clamp(singleFull); err != nil {
++			upstream.Close()
++			return err
++		}
++		fmt.Printf("SINGLE_RAMP 0 0 %d 0\n", singleFull)
++		return relay(client, upstream)
++	}
++	if err := clamp(singleStart); err != nil {
++		upstream.Close()
++		return err
++	}
++	start := time.Now()
++	stop := make(chan struct{})
++	done := make(chan error, 1)
++	go func() {
++		steps := singleSteps(*singleStep)
++		for i := 1; i <= steps+1; i++ {
++			select {
++			case <-stop:
++				done <- nil
++				return
++			case <-time.After(16 * time.Millisecond):
++			}
++			target := singleStart + i*(*singleStep<<10)
++			if i > steps {
++				target = singleFull
++			}
++			if err := clamp(target); err != nil {
++				upstream.Close()
++				done <- err
++				return
++			}
++		}
++		fmt.Printf("SINGLE_RAMP %d %d %d %d\n", *singleStep, steps, singleFull, time.Since(start).Microseconds())
++		done <- nil
++	}()
++	err = relay(client, upstream)
++	close(stop)
++	return errors.Join(err, <-done)
++}
++
+@@ -308,0 +396,3 @@
++	if *singleStep >= 0 {
++		return singleRelay(client, tcp)
++	}
+@@ -319,0 +410,3 @@
++	if *singleStep != -1 && *singleStep != 0 && singleSteps(*singleStep) == 0 {
++		log.Fatal("invalid single-stream WAN growth")
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -13,0 +14,8 @@
++func TestSingleSteps(t *testing.T) {
++	for kib, want := range map[int]int{0: 0, 512: 45, 1536: 15, 256: 0, -512: 0} {
++		if steps := singleSteps(kib); steps != want || (steps > 0 && singleStart+steps*(kib<<10) != 24<<20) {
++			t.Fatalf("unexpected step count %d for %d KiB", steps, kib)
++		}
++	}
++}
++

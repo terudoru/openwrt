@@ -1,0 +1,46 @@
+--- a/main.go
++++ b/main.go
+@@ -689,0 +690,6 @@
++// Only the paired, prewarmed duplex experiment may use the smaller
++// opening target. The subsequent lift decision can still grow past it.
++func validTaperTarget(kib, gap, warm, hold int) bool {
++	return kib == 2240 || (kib == 2176 && gap == 1000 && warm == 1 && hold == 1)
++}
++
+@@ -1305,0 +1312,4 @@
++	taperTarget := validTaperTarget(*settleKiB, *startGap, *fdWarm, *coast8)
++	if *settleKiB == 2176 && (*tailRatio != 256 || *downloadRatio != 64) {
++		log.Fatal("invalid duplex handoff")
++	}
+@@ -1307 +1317 @@
+-		if *openingMS != 2 || !*softStep || !*earlyStep || (*settleKiB != 2432 && *settleKiB != 2336 && *settleKiB != 2240) {
++		if *openingMS != 2 || !*softStep || !*earlyStep || (*settleKiB != 2432 && *settleKiB != 2336 && !taperTarget) {
+@@ -1316 +1326 @@
+-		if *settleKiB != 2240 || *creditRatio != 32 || (*tailRatio != 32 && *tailRatio != 128 && *tailRatio != 256) {
++		if !taperTarget || *creditRatio != 32 || (*tailRatio != 32 && *tailRatio != 128 && *tailRatio != 256) {
+@@ -1329 +1339 @@
+-			*openingMS != 2 || *settleKiB != 2240 || *tailRatio != 256 || *pivotMiB != 32 || *cruiseMbps != 9250 {
++			*openingMS != 2 || !taperTarget || *tailRatio != 256 || *pivotMiB != 32 || *cruiseMbps != 9250 {
+--- a/main_test.go
++++ b/main_test.go
+@@ -992,0 +993,20 @@
++
++func TestDuplexHandoff(t *testing.T) {
++	if !validTaperTarget(2240, 1250, -1, -1) || !validTaperTarget(2176, 1000, 1, 1) ||
++		validTaperTarget(2176, 1250, 1, 1) || validTaperTarget(2176, 1000, 0, 1) ||
++		validTaperTarget(2176, 1000, 1, 0) || validTaperTarget(2175, 1000, 1, 1) {
++		t.Fatal("invalid handoff guard")
++	}
++	hold, cruise := *coast8, *cruiseMbps
++	defer func() { *coast8, *cruiseMbps = hold, cruise }()
++	*coast8, *cruiseMbps = 1, 9250
++	for _, target := range []int{2176, 2240} {
++		w := liftWindow{initial: 896, current: min(target, taperWindow(32, 256, 240000, 96<<20))}
++		if w.current != target {
++			t.Fatalf("handoff got %d want %d", w.current, target)
++		}
++		if got := w.next(3200, 250000, 8900*31250, 1100*31250, 1125*31250); got != target+32 {
++			t.Fatalf("growth after %d got %d", target, got)
++		}
++	}
++}

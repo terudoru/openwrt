@@ -1,0 +1,27 @@
+--- a/main.go
++++ b/main.go
+@@ -200 +200 @@
+-	wan, err := readLeg(upstream, "bbr")
++	wan, err := readLeg(upstream, *wanGainCC)
+@@ -899,0 +900,17 @@
++// VM only. Select the WAN variant before connecting, including the
++// control, so all three arms take the same dial path.
++var wanGainCC = flag.String("lab-wan-gain-cc", "bbr", "WAN BBRv3 startup variant")
++
++func selectWANGain(_, _ string, raw syscall.RawConn) error {
++	switch *wanGainCC {
++	case "bbr", "bbr_g200", "bbr_g150":
++	default:
++		return fmt.Errorf("unknown WAN variant %q", *wanGainCC)
++	}
++	var inner error
++	err := raw.Control(func(fd uintptr) {
++		inner = syscall.SetsockoptString(int(fd), syscall.IPPROTO_TCP, syscall.TCP_CONGESTION, *wanGainCC)
++	})
++	return errors.Join(err, inner)
++}
++
+@@ -907 +924,2 @@
+-	upstream, err := net.DialTimeout("tcp", dst.String(), r.dialTimeout)
++	dialer := net.Dialer{Timeout: r.dialTimeout, Control: selectWANGain}
++	upstream, err := dialer.Dial("tcp", dst.String())

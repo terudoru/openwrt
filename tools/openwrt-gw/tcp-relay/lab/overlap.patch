@@ -1,0 +1,82 @@
+--- a/main.go
++++ b/main.go
+@@ -217,0 +218,41 @@
++// VM only. Check actual download membership while the first 4 MiB pass.
++// Return to the ordinary copy path after one pause or the startup deadline.
++var overlapMS = flag.Int("lab-overlap-ms", 0, "pause a bulk upload once if eight downloads overlap")
++
++func overlapDecision(ms, mib, count int, age int64) (time.Duration, bool) {
++	if age >= 250000 {
++		return 0, true
++	}
++	if count >= 8 {
++		return time.Duration(ms) * time.Millisecond, true
++	}
++	return 0, mib == 4
++}
++
++func copyOverlappingUpload(dst, src *net.TCPConn, ms int) error {
++	start := time.Now()
++	for mib := 1; mib <= 4; mib++ {
++		if _, err := io.CopyN(dst, src, 1<<20); err != nil {
++			if err == io.EOF {
++				return nil
++			}
++			return err
++		}
++		downloads.mu.Lock()
++		count := len(downloads.members)
++		downloads.mu.Unlock()
++		before := time.Now()
++		age := before.Sub(start).Microseconds()
++		pause, done := overlapDecision(ms, mib, count, age)
++		time.Sleep(pause)
++		waited := time.Since(before)
++		fmt.Printf("OVERLAP %d %d %d %d %d %d\n",
++			dst.RemoteAddr().(*net.TCPAddr).Port, mib, count, age, pause.Microseconds(), waited.Microseconds())
++		if done {
++			break
++		}
++	}
++	_, err := io.Copy(dst, src)
++	return err
++}
++
+@@ -236,1 +277,3 @@
+-		} else if *checkUploads && src == client {
++		} else if src == client && *overlapMS != 0 {
++			err = copyOverlappingUpload(dst, src, *overlapMS)
++		} else if src == client && *lead {
+@@ -796,0 +840,3 @@
++	if *overlapMS != 0 && (*lead || !*checkUploads || (*overlapMS != 30 && *overlapMS != 60)) {
++		log.Fatal("invalid upload overlap policy")
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -13,0 +14,26 @@
++func TestOverlapDecision(t *testing.T) {
++	for _, ms := range []int{30, 60} {
++		for _, tc := range []struct {
++			mib, downloads int
++			age            int64
++			pause, done    bool
++		}{
++			{1, 0, 100, false, false},
++			{3, 7, 249999, false, false},
++			{4, 7, 249999, false, true},
++			{1, 8, 100, true, true},
++			{4, 8, 249999, true, true},
++			{1, 8, 250000, false, true},
++		} {
++			wait, done := overlapDecision(ms, tc.mib, tc.downloads, tc.age)
++			want := time.Duration(0)
++			if tc.pause {
++				want = time.Duration(ms) * time.Millisecond
++			}
++			if wait != want || done != tc.done {
++				t.Fatalf("ms=%d case=%+v got %s, %v", ms, tc, wait, done)
++			}
++		}
++	}
++}
++

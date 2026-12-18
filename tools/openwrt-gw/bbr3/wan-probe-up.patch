@@ -1,0 +1,45 @@
+--- a/net/ipv4/tcp_bbr.c
++++ b/net/ipv4/tcp_bbr.c
+@@ -474,0 +475,39 @@
++/* Isolated VM only. Keep the default margin, STARTUP and LAN behavior.
++ * Count gain selections, not probe cycles or packets sent.
++ */
++static bool lab_half_probe __read_mostly;
++module_param_named(lab_half_probe, lab_half_probe, bool, 0600);
++static DEFINE_PER_CPU(unsigned long, lab_up_320);
++static DEFINE_PER_CPU(unsigned long, lab_up_288);
++
++static int lab_read_up(char *buf, const struct kernel_param *kp)
++{
++	unsigned long full = 0, half = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		full += READ_ONCE(per_cpu(lab_up_320, cpu));
++		half += READ_ONCE(per_cpu(lab_up_288, cpu));
++	}
++	return scnprintf(buf, PAGE_SIZE, "%lu %lu\n", full, half);
++}
++
++static const struct kernel_param_ops lab_up_ops = { .get = lab_read_up };
++module_param_cb(lab_up_stats, &lab_up_ops, NULL, 0400);
++
++static u32 lab_up_gain(struct sock *sk, u32 phase)
++{
++	u32 gain = bbr_pacing_gain[phase];
++
++	BUILD_BUG_ON(BBR_UNIT != 256);
++	if (phase == BBR_BW_PROBE_UP && inet_csk(sk)->icsk_ca_ops == &lab_m[1]) {
++		if (READ_ONCE(lab_half_probe))
++			gain = BBR_UNIT * 9 / 8;
++		if (gain == 288)
++			this_cpu_inc(lab_up_288);
++		else if (gain == 320)
++			this_cpu_inc(lab_up_320);
++	}
++	return gain;
++}
++
+@@ -1001 +1040 @@
+-		bbr->pacing_gain = bbr_pacing_gain[bbr->cycle_idx];
++		bbr->pacing_gain = lab_up_gain(sk, bbr->cycle_idx);

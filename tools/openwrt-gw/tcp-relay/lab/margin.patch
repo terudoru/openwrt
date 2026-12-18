@@ -1,0 +1,29 @@
+--- a/main.go
++++ b/main.go
+@@ -202 +202 @@
+-	wan, err := readLeg(upstream, "bbr")
++	wan, err := readLeg(upstream, *marginCC)
+@@ -1132,0 +1133,16 @@
++// VM only. Keep the LAN socket and both CUBIC endpoints unchanged.
++var marginCC = flag.String("lab-wan-margin-cc", "bbr", "WAN BBRv3 ProbeBW pacing margin variant")
++
++func selectMargin(_, _ string, raw syscall.RawConn) error {
++	switch *marginCC {
++	case "bbr", "bbr_m0", "bbr_m1", "bbr_m2":
++	default:
++		return fmt.Errorf("invalid WAN congestion control %q", *marginCC)
++	}
++	var inner error
++	err := raw.Control(func(fd uintptr) {
++		inner = syscall.SetsockoptString(int(fd), syscall.IPPROTO_TCP, syscall.TCP_CONGESTION, *marginCC)
++	})
++	return errors.Join(err, inner)
++}
++
+@@ -1140 +1156,2 @@
+-	upstream, err := net.DialTimeout("tcp", dst.String(), r.dialTimeout)
++	dialer := net.Dialer{Timeout: r.dialTimeout, Control: selectMargin}
++	upstream, err := dialer.Dial("tcp", dst.String())
+@@ -1157 +1174 @@
+-	initial, err := readLeg(tcp, "bbr")
++	initial, err := readLeg(tcp, *marginCC)

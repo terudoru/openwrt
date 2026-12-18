@@ -1,0 +1,91 @@
+--- a/main.go
++++ b/main.go
+@@ -804,0 +805,15 @@
++// VM only. Space out the eight socket updates during the first six
++// post-opening samples. The WAN dial order and target sizes stay fixed.
++var phase8 = flag.Int("lab-phase8-us", -1, "early window writes (0 together, 1000 us between pairs, 2000 us between sockets)")
++
++func phaseGap(us, check, index int) time.Duration {
++	// The second socket in a pair follows the first without a timer.
++	if us == 1000 && index%2 == 1 {
++		return 0
++	}
++	if us > 0 && check >= 1 && check <= 6 && index > 0 {
++		return time.Duration(us) * time.Microsecond
++	}
++	return 0
++}
++
+@@ -997,0 +1013,5 @@
++			// The membership lock protects each socket for the whole batch.
++			// Copying continues independently. Trace the reference arm too.
++			trace := *phase8 >= 0 && w.checks <= 6
++			var stamps [8]int64
++			i := 0
+@@ -998,0 +1019,3 @@
++				if delay := phaseGap(*phase8, w.checks, i); delay > 0 {
++					time.Sleep(delay)
++				}
+@@ -1001,0 +1025,3 @@
++				if trace {
++					stamps[i] = monoUS()
++				}
+@@ -1002,0 +1029,5 @@
++				i++
++			}
++			if trace {
++				fmt.Printf("PHASE_STEP %d %d %d %d %d %d %d %d %d %d\n", w.checks, next,
++					stamps[0], stamps[1], stamps[2], stamps[3], stamps[4], stamps[5], stamps[6], stamps[7])
+@@ -1012 +1043,6 @@
+-	w.timer = time.AfterFunc(250*time.Millisecond, func() { s.sample(w) })
++	interval := 250 * time.Millisecond
++	if *phase8 >= 0 && w.checks <= 6 {
++		// Keep the next decision on the same clock in the two arms.
++		interval = time.Until(now.Add(interval))
++	}
++	w.timer = time.AfterFunc(interval, func() { s.sample(w) })
+@@ -1513,0 +1550,10 @@
++	}
++	if *phase8 != -1 {
++		if (*phase8 != 0 && *phase8 != 1000 && *phase8 != 2000) || *pick8 != 2 {
++			log.Fatal("invalid early receive window spacing")
++		}
++		if *phase8 == 1000 {
++			fmt.Println("PHASE8 1000 2")
++		} else {
++			fmt.Printf("PHASE8 %d\n", *phase8)
++		}
+--- a/main_test.go
++++ b/main_test.go
+@@ -1113,0 +1114,31 @@
++
++func TestEarlyWindowSpacing(t *testing.T) {
++	for _, us := range []int{-1, 0, 1000, 2000} {
++		for check := 0; check <= 38; check++ {
++			var sum time.Duration
++			for i := 0; i < 8; i++ {
++				d := phaseGap(us, check, i)
++				if us == 1000 {
++					pause := check > 0 && check < 7 && (i == 2 || i == 4 || i == 6)
++					if (pause && d != time.Millisecond) || (!pause && d != 0) {
++						t.Fatalf("sample %d socket %d: unexpected pair delay %v", check, i, d)
++					}
++				}
++				if i == 0 && d != 0 {
++					t.Fatal("first socket must not wait")
++				}
++				sum += d
++			}
++			var want time.Duration
++			if us == 2000 && check > 0 && check < 7 {
++				want = 14 * time.Millisecond
++			}
++			if us == 1000 && check > 0 && check < 7 {
++				want = 3 * time.Millisecond
++			}
++			if sum != want {
++				t.Fatalf("spacing %d sample %d: %v, want %v", us, check, sum, want)
++			}
++		}
++	}
++}

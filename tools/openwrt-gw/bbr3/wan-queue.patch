@@ -1,0 +1,51 @@
+--- a/net/ipv4/tcp_bbr.c
++++ b/net/ipv4/tcp_bbr.c
+@@ -521,0 +522,45 @@
++/* Isolated VM only. Compare CRUISE decisions on the WAN while keeping
++ * the separate UP guard enabled. Neither arm sees the simulated ISP.
++ */
++static bool lab_queue_guard __read_mostly;
++module_param_named(lab_queue_guard, lab_queue_guard, bool, 0600);
++static DEFINE_PER_CPU(unsigned long, lab_cruise_total);
++static DEFINE_PER_CPU(unsigned long, lab_cruise_delayed);
++static DEFINE_PER_CPU(unsigned long, lab_cruise_eased);
++
++static int lab_read_queue(char *buf, const struct kernel_param *kp)
++{
++	unsigned long total = 0, delayed = 0, eased = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		total += READ_ONCE(per_cpu(lab_cruise_total, cpu));
++		delayed += READ_ONCE(per_cpu(lab_cruise_delayed, cpu));
++		eased += READ_ONCE(per_cpu(lab_cruise_eased, cpu));
++	}
++	return scnprintf(buf, PAGE_SIZE, "%lu %lu %lu\n", total, delayed, eased);
++}
++
++static const struct kernel_param_ops lab_queue_ops = { .get = lab_read_queue };
++module_param_cb(lab_queue_stats, &lab_queue_ops, NULL, 0400);
++
++static u32 lab_queue_gain(struct sock *sk, u32 phase)
++{
++	const struct bbr *bbr = inet_csk_ca(sk);
++	u32 srtt_us;
++
++	if (phase != BBR_BW_PROBE_CRUISE || inet_csk(sk)->icsk_ca_ops != &lab_m[1])
++		return lab_delay_gain(sk, phase);
++
++	this_cpu_inc(lab_cruise_total);
++	srtt_us = tcp_sk(sk)->srtt_us >> 3;
++	if (srtt_us > bbr->min_rtt_us && srtt_us - bbr->min_rtt_us >= 1250) {
++		this_cpu_inc(lab_cruise_delayed);
++		if (READ_ONCE(lab_queue_guard)) {
++			this_cpu_inc(lab_cruise_eased);
++			return BBR_UNIT * 31 / 32;
++		}
++	}
++	return bbr_pacing_gain[phase];
++}
++
+@@ -1048 +1093 @@
+-		bbr->pacing_gain = lab_delay_gain(sk, bbr->cycle_idx);
++		bbr->pacing_gain = lab_queue_gain(sk, bbr->cycle_idx);

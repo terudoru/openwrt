@@ -1,0 +1,388 @@
+--- a/main.go
++++ b/main.go
+@@ -546,0 +547,48 @@
++// Compare a shared schedule with two independent address families. Timestamp
++// reservations under the same lock, but never sleep or dial while holding it.
++var family8 = flag.Bool("lab-family8", false, "trace shared vs per-family WAN dial spacing")
++
++type familySchedule struct {
++	mu     sync.Mutex
++	lanes  [2]dialSchedule
++	origin time.Time
++	seq    int
++}
++
++func familyGapOK(policy, us int) bool {
++	return ((policy == 0 || policy == 5) && us == 1250) || (policy == 6 && us == 1875)
++}
++
++var familyStarts = familySchedule{origin: time.Now()}
++
++func (s *familySchedule) lane(addr netip.Addr, split bool) *dialSchedule {
++	if split && addr.Unmap().Is6() {
++		return &s.lanes[1]
++	}
++	return &s.lanes[0]
++}
++
++func (s *familySchedule) reserve(addr netip.Addr, split bool, step time.Duration) (int, time.Time, time.Time) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.seq++
++	now := time.Now()
++	return s.seq, now, s.lane(addr, split).reserve(now, step)
++}
++
++type familyDial struct {
++	seq, version    int
++	at, slot, awake time.Duration
++}
++
++func (s *familySchedule) wait(addr netip.Addr, split bool, step time.Duration) familyDial {
++	seq, now, slot := s.reserve(addr, split, step)
++	time.Sleep(time.Until(slot))
++	awake := time.Since(s.origin)
++	version := 6
++	if addr.Unmap().Is4() {
++		version = 4
++	}
++	return familyDial{seq, version, now.Sub(s.origin), slot.Sub(s.origin), awake}
++}
++
+@@ -608 +656 @@
+-	if *flight8 == 2 && kib > 2432 && kib <= 3200 {
++	if *flight8 == 2 && kib > 2432 && kib <= 8192 {
+@@ -615 +663 @@
+-	if kib > 2432 && kib <= 3200 && size == flightBuffer(kib)<<10 {
++	if kib > 2432 && kib <= 8192 && size == flightBuffer(kib)<<10 {
+@@ -781,0 +830,174 @@
++// VM only. A temporary per-socket window overlays the normal group policy.
++// The receiver sees only its own TCP counters, never the workload schedule.
++var active8 = flag.Int("lab-active8", -1, "compare active download and resume policies")
++
++func activeWindow(n int, us, total, high uint64) int {
++	if n < 1 || n > 4 || us == 0 || total*8 >= 8500*us || high*8 < 1000*us {
++		return 0
++	}
++	return min(8192, 8*2304/n)
++}
++
++// After one complete sample at the regular ceiling, spread any
++// additional growth over successive sampling intervals.
++func activeStep(base, previous, target int, changed bool) int {
++	if changed || base != 3200 || target <= previous {
++		return previous
++	}
++	return min(max(previous, base)+128, target)
++}
++
++// Arm only for a partial stall after the group window has grown.
++// Keep the usual policy until a quiet connection starts receiving again.
++func activeRestore(count, current int) bool {
++	return count >= 1 && count <= 4 && current > 2560
++}
++
++// Apply one symmetric spread after reaching line rate. Rank the previous
++// sample from slow to fast. Ports break ties in this VM's eight flows.
++func offsetTarget(base, port int, amounts map[int]uint64) int {
++	rank := 0
++	for peer, n := range amounts {
++		if n < amounts[port] || (n == amounts[port] && peer < port) {
++			rank++
++		}
++	}
++	return base + (7-2*rank)*16
++}
++
++func (w *liftWindow) applyOffset(delta map[*net.TCPConn]uint64, us, total uint64, changed bool) (int, int) {
++	if w.offset > 0 && changed {
++		// The regular update has already replaced all eight clamps.
++		w.offset = -1
++	}
++	if w.offset != 0 || w.current > 2432 || total*8 < 9100*us {
++		return max(w.offset, 0), 0
++	}
++	amounts := make(map[int]uint64, 8)
++	for c, n := range delta {
++		amounts[c.RemoteAddr().(*net.TCPAddr).Port] = n
++	}
++	if len(amounts) != 8 {
++		log.Fatal("expected eight distinct VM peers")
++	}
++	var targets strings.Builder
++	for c := range delta {
++		port := c.RemoteAddr().(*net.TCPAddr).Port
++		kib := offsetTarget(w.current, port, amounts)
++		if err := setWindowSize(c, 3840<<10, kib); err != nil {
++			log.Fatal(err)
++		}
++		fmt.Fprintf(&targets, " %d:%d", port, kib)
++		w.offset = max(w.offset, kib)
++	}
++	fmt.Printf("ACTIVE_OFFSET %d%s\n", w.checks, targets.String())
++	return w.offset, 8
++}
++
++type activeLoan struct {
++	quiet map[*net.TCPConn]uint64
++	size  int
++	timer *time.Timer
++}
++
++func (l *activeLoan) apply(w *liftWindow, restore bool) {
++	kib := l.size
++	if restore {
++		kib = w.current
++	}
++	for c := range w.bytes {
++		if _, idle := l.quiet[c]; idle {
++			continue
++		}
++		if err := setWindowSize(c, flightBuffer(kib)<<10, kib); err != nil {
++			log.Fatal(err)
++		}
++	}
++}
++
++// A late callback cannot touch sockets belonging to a different group or loan.
++func (s *downloadSet) watchActive(w *liftWindow, l *activeLoan) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.lift != w || w.loan != l {
++		return
++	}
++	for c, before := range l.quiet {
++		n, err := received(c)
++		if err != nil || n < before {
++			log.Fatalf("invalid idle counter: %v", err)
++		}
++		if n > before {
++			s.endActive(w, c, n-before)
++			return
++		}
++	}
++	l.timer.Reset(4 * time.Millisecond)
++}
++
++func (s *downloadSet) endActive(w *liftWindow, c *net.TCPConn, delta uint64) {
++	l := w.loan
++	l.timer.Stop()
++	writes := len(w.bytes) - len(l.quiet)
++	if *active8 == 3 {
++		w.current, w.pending = 2304, false
++		writes = len(w.bytes)
++		for peer := range w.bytes {
++			if err := setWindowSize(peer, flightBuffer(w.current)<<10, w.current); err != nil {
++				log.Fatal(err)
++			}
++		}
++	} else {
++		l.apply(w, true)
++	}
++	w.loan = nil
++	fmt.Printf("ACTIVE_END %d %d %d %d %d %d\n", w.checks, c.RemoteAddr().(*net.TCPAddr).Port,
++		delta, monoUS(), w.current, writes)
++}
++
++func (s *downloadSet) adjustActive(w *liftWindow, delta map[*net.TCPConn]uint64, us, total, high uint64, changed bool) {
++	var counters strings.Builder
++	quiet := make(map[*net.TCPConn]uint64)
++	for c, n := range delta {
++		fmt.Fprintf(&counters, " %d:%d", c.RemoteAddr().(*net.TCPAddr).Port, n)
++		if n == 0 {
++			quiet[c] = w.bytes[c]
++		}
++	}
++	count := len(delta) - len(quiet)
++	if *active8 > 0 && *active8 <= 3 && w.initial == 896 {
++		size := activeWindow(count, us, total, high)
++		if *active8 == 2 {
++			if l := w.loan; l != nil {
++				if next := activeStep(w.current, l.size, size, changed); next != l.size {
++					l.size, changed = next, true
++				}
++			} else {
++				size = activeStep(w.current, 0, size, changed)
++			}
++		}
++		arm := size > 0
++		if *active8 == 3 {
++			arm, size = activeRestore(count, w.current), 0
++		}
++		if arm && w.loan == nil {
++			l := &activeLoan{quiet: quiet, size: size}
++			w.loan = l
++			l.timer = time.AfterFunc(4*time.Millisecond, func() { s.watchActive(w, l) })
++			changed = true
++		}
++	}
++	size, writes := 0, 0
++	if *active8 == 4 && w.initial == 896 {
++		size, writes = w.applyOffset(delta, us, total, changed)
++	}
++	if l := w.loan; l != nil && l.size > 0 {
++		size = l.size
++		if changed {
++			l.apply(w, false)
++			writes = len(delta) - len(l.quiet)
++		}
++	}
++	fmt.Printf("ACTIVE_RX %d %d %d%s\n", w.checks, size, writes, counters.String())
++}
++
+@@ -784,0 +1007,2 @@
++	offset  int
++	loan    *activeLoan
+@@ -939,0 +1164,4 @@
++	var deltas map[*net.TCPConn]uint64
++	if *active8 >= 0 && !w.last.IsZero() {
++		deltas = make(map[*net.TCPConn]uint64)
++	}
+@@ -953,0 +1182,8 @@
++		if deltas != nil {
++			deltas[c] = delta
++			if l := w.loan; l != nil {
++				if before, idle := l.quiet[c]; idle && n > before {
++					s.endActive(w, c, n-before)
++				}
++			}
++		}
+@@ -966,0 +1203 @@
++		prior := w.current
+@@ -977,0 +1215,3 @@
++		if deltas != nil {
++			s.adjustActive(w, deltas, us, total, high, prior != w.current)
++		}
+@@ -1012,0 +1253,3 @@
++		if w.loan != nil {
++			w.loan.timer.Stop()
++		}
+@@ -1173 +1416,4 @@
+-	if *startGap > 0 {
++	var dial familyDial
++	if *family8 {
++		dial = familyStarts.wait(dst.Addr(), *active8 >= 5, time.Duration(*startGap)*time.Microsecond)
++	} else if *startGap > 0 {
+@@ -1187,0 +1434,4 @@
++	}
++	if *family8 {
++		fmt.Printf("FAMILY_DIAL %d %d %d %d %d %d\n", dial.seq, dst.Port(), dial.version,
++			dial.at, dial.slot, dial.awake)
+@@ -1332,0 +1583,9 @@
++	if (*active8 >= 5 && !*family8) || (*family8 && !familyGapOK(*active8, *startGap)) {
++		log.Fatal("invalid WAN reservation comparison")
++	}
++	if *active8 != -1 {
++		if (*active8 < 0 || *active8 > 6) || *coast8 != 1 {
++			log.Fatal("invalid active download trial")
++		}
++		fmt.Printf("ACTIVE8 %d\n", *active8)
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,105 @@
++
++func TestFamilySchedule(t *testing.T) {
++	for _, policy := range []int{0, 5, 6} {
++		split := policy != 0
++		var s familySchedule
++		base := time.Unix(1, 0)
++		us, other := 1250, 1875
++		if policy == 6 {
++			us, other = other, us
++		}
++		if !familyGapOK(policy, us) || familyGapOK(policy, other) || familyGapOK(4, us) {
++			t.Fatalf("unexpected gap validation for policy %d", policy)
++		}
++		step := time.Duration(us) * time.Microsecond
++		for i, text := range []string{"192.0.2.1", "2001:db8::1", "::ffff:192.0.2.2", "2001:db8::2"} {
++			slot := s.lane(netip.MustParseAddr(text), split).reserve(base, step)
++			index := i
++			if split {
++				index /= 2
++			}
++			if !slot.Equal(base.Add(time.Duration(index) * step)) {
++				t.Fatalf("split %t entry %d got %v", split, i, slot.Sub(base))
++			}
++		}
++	}
++}
++
++func TestActiveOffset(t *testing.T) {
++	amounts := map[int]uint64{1: 16, 2: 1, 3: 3, 4: 5, 5: 5, 6: 22, 7: 20, 8: 4}
++	for _, base := range []int{2240, 2272, 2432} {
++		sum := 0
++		for i, port := range []int{2, 3, 8, 4, 5, 1, 7, 6} {
++			got := offsetTarget(base, port, amounts)
++			if got != base+112-32*i || receiveWindow(3840<<10, got) != got<<10 {
++				t.Fatalf("base %d port %d got %d", base, port, got)
++			}
++			sum += got
++		}
++		if sum != 8*base {
++			t.Fatal("aggregate window changed")
++		}
++	}
++	w := liftWindow{current: 2240, offset: 2352}
++	for _, tc := range []struct {
++		change bool
++		want   int
++	}{{false, 2352}, {true, 0}, {false, 0}} {
++		if got, writes := w.applyOffset(nil, 250000, 285000000, tc.change); got != tc.want || writes != 0 {
++			t.Fatalf("offset %d writes %d", got, writes)
++		}
++	}
++}
++
++func TestActiveRestore(t *testing.T) {
++	for _, tc := range []struct {
++		count, current int
++		want           bool
++	}{
++		{0, 3200, false}, {4, 2560, false}, {4, 2592, true},
++		{2, 3200, true}, {1, 2688, true}, {5, 3200, false}, {8, 3200, false},
++	} {
++		if got := activeRestore(tc.count, tc.current); got != tc.want {
++			t.Fatalf("%+v got %t", tc, got)
++		}
++	}
++}
++
++func TestActiveStep(t *testing.T) {
++	for _, tc := range []struct {
++		base, previous, target, want int
++		changed                      bool
++	}{
++		{3072, 0, 8192, 0, false},
++		{3200, 0, 8192, 0, true},
++		{3200, 0, 0, 0, false},
++		{3200, 0, 8192, 3328, false},
++		{3200, 3328, 8192, 3456, false},
++		{3200, 3328, 0, 3328, false},
++		{3200, 4480, 4608, 4608, false},
++		{3200, 4608, 4608, 4608, false},
++	} {
++		if got := activeStep(tc.base, tc.previous, tc.target, tc.changed); got != tc.want {
++			t.Fatalf("%+v got %d", tc, got)
++		}
++	}
++}
++
++func TestActiveWindow(t *testing.T) {
++	old := *flight8
++	defer func() { *flight8 = old }()
++	*flight8 = 2
++	for _, tc := range []struct{ active, total, high, want int }{
++		{0, 0, 0, 0}, {1, 1900, 1900, 8192}, {2, 2450, 1300, 8192},
++		{3, 3000, 1000, 6144}, {4, 8499, 2500, 4608}, {4, 8500, 2500, 0},
++		{4, 3500, 999, 0}, {5, 6000, 1400, 0}, {8, 8100, 1300, 0},
++	} {
++		got := activeWindow(tc.active, 250000, uint64(tc.total)*31250, uint64(tc.high)*31250)
++		if got != tc.want {
++			t.Fatalf("%+v got %d", tc, got)
++		}
++		if got != 0 && (flightBuffer(got) != got*2 || receiveWindow(got*2<<10, got) != got<<10) {
++			t.Fatal("active socket settings")
++		}
++	}
++}

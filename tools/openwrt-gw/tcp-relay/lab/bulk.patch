@@ -1,0 +1,144 @@
+--- a/main.go
++++ b/main.go
+@@ -173,0 +174,50 @@
++// VM only. A download request can be short, so decide from bytes forwarded
++// toward the WAN, independently of the response and of any test port numbers.
++var uploadPolicy = flag.String("lab-upload", "", "observe all sockets, or tune uploads after 64 KiB (bulk, prio)")
++
++const uploadThreshold = 64 << 10
++
++func copyUpload(dst, src *net.TCPConn) error {
++	if _, err := io.CopyN(dst, src, uploadThreshold); err != nil {
++		if err == io.EOF {
++			return nil
++		}
++		return err
++	}
++	if err := configureWAN(dst); err != nil {
++		return err
++	}
++	if *uploadPolicy == "prio" {
++		raw, err := dst.SyscallConn()
++		if err != nil {
++			return err
++		}
++		var inner error
++		err = raw.Control(func(fd uintptr) {
++			inner = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_PRIORITY, 1)
++		})
++		if err := errors.Join(err, inner); err != nil {
++			return err
++		}
++	}
++	_, err := io.Copy(dst, src)
++	return err
++}
++
++func uploadOptions(c *net.TCPConn) (int, int, error) {
++	const tcpNotSentLowat = 25
++	raw, err := c.SyscallConn()
++	if err != nil {
++		return 0, 0, err
++	}
++	var lowat, priority int
++	var inner error
++	err = raw.Control(func(fd uintptr) {
++		lowat, inner = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_TCP, tcpNotSentLowat)
++		if inner == nil {
++			priority, inner = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_PRIORITY)
++		}
++	})
++	return lowat, priority, errors.Join(err, inner)
++}
++
+@@ -182,0 +233,10 @@
++	if *uploadPolicy != "" {
++		lowat, priority, err := uploadOptions(upstream)
++		if err != nil {
++			return err
++		}
++		if _, err := fmt.Printf("UPLOAD %d %s %d %d\n", upstream.RemoteAddr().(*net.TCPAddr).Port,
++			*uploadPolicy, lowat, priority); err != nil {
++			return err
++		}
++	}
+@@ -202,0 +263,2 @@
++		} else if dst == upstream && (*uploadPolicy == "bulk" || *uploadPolicy == "prio") {
++			err = copyUpload(dst, src)
+@@ -538,4 +600,6 @@
+-	if err := configureWAN(tcp); err != nil {
+-		tcp.Close()
+-		return fmt.Errorf("configure WAN socket: %w", err)
+-	}
++	if *uploadPolicy == "" || *uploadPolicy == "all" {
++		if err := configureWAN(tcp); err != nil {
++			tcp.Close()
++			return fmt.Errorf("configure WAN socket: %w", err)
++		}
++	}
+@@ -555,0 +620,9 @@
++	switch *uploadPolicy {
++	case "", "all":
++	case "bulk", "prio":
++		if *wanLowat != 256<<10 || *lanCC != "bbr" {
++			log.Fatal("upload tests require a 256 KiB WAN threshold and BBR")
++		}
++	default:
++		log.Fatal("unknown upload policy")
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,53 @@
++
++func TestUploadThreshold(t *testing.T) {
++	prevPolicy, prevLowat := *uploadPolicy, *wanLowat
++	defer func() { *uploadPolicy, *wanLowat = prevPolicy, prevLowat }()
++	*wanLowat = 256 << 10
++	for _, policy := range []string{"bulk", "prio"} {
++		*uploadPolicy = policy
++		for _, n := range []int{0, 1, uploadThreshold - 1, uploadThreshold, uploadThreshold + 12345} {
++			checkUpload(t, n, policy)
++		}
++	}
++}
++
++func checkUpload(t *testing.T, n int, policy string) {
++	t.Helper()
++	client, lan := tcpPair(t)
++	defer client.Close()
++	defer lan.Close()
++	wan, server := tcpPair(t)
++	defer wan.Close()
++	defer server.Close()
++	body := make([]byte, n)
++	for i := range body {
++		body[i] = byte(i * 17)
++	}
++	done := make(chan error, 2)
++	go func() {
++		_, err := client.Write(body)
++		done <- errors.Join(err, client.CloseWrite())
++	}()
++	go func() { done <- errors.Join(copyUpload(wan, lan), wan.CloseWrite()) }()
++	got, err := io.ReadAll(server)
++	if err != nil || string(got) != string(body) {
++		t.Fatalf("%s %d bytes: got %d, %v", policy, n, len(got), err)
++	}
++	if err := errors.Join(<-done, <-done); err != nil {
++		t.Fatal(err)
++	}
++	wantLowat, wantPriority := 0, 0
++	if n >= uploadThreshold {
++		wantLowat = 256 << 10
++		if policy == "prio" {
++			wantPriority = 1
++		}
++	}
++	lowat, priority, err := uploadOptions(wan)
++	if err != nil || lowat != wantLowat || priority != wantPriority {
++		t.Fatalf("%s %d bytes: got %d/%d, %v", policy, n, lowat, priority, err)
++	}
++	if lowat, priority, err := uploadOptions(lan); err != nil || lowat != 0 || priority != 0 {
++		t.Fatalf("LAN changed: %d/%d, %v", lowat, priority, err)
++	}
++}

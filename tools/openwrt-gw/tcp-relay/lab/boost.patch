@@ -1,0 +1,75 @@
+--- a/main.go
++++ b/main.go
+@@ -507,0 +508,11 @@
++// VM only. Compare both arms at the same points in the opening trace.
++var boostMbps = flag.Int("lab-boost-mbps", 0, "advance the lift below this opening rate with concurrent uploads")
++
++func boostWindow(initial, threshold int, us int64, bytes uint64) int {
++	// Ignore short samples if scheduling delayed the first counter read.
++	if initial == 2432 && us >= 100000 && bytes*8 < uint64(threshold)*uint64(us) {
++		return 3200
++	}
++	return 2432
++}
++
+@@ -533,0 +545,3 @@
++	if w.markUS == 0 && us >= 100000 {
++		w.markUS, w.markRX = us, total
++	}
+@@ -537,0 +552,18 @@
++		if *checkUploads {
++			threshold := *boostMbps
++			if total < w.markRX {
++				log.Fatal("decreasing opening counter")
++			}
++			delta := total - w.markRX
++			next := boostWindow(w.initial, threshold, us-w.markUS, delta)
++			if next != w.current {
++				for c := range s.members {
++					if err := setWindowSize(c, 3840<<10, next); err != nil {
++						log.Fatal(err)
++					}
++					w.updates++
++				}
++				w.current = next
++			}
++			fmt.Printf("BOOST %d %d %d %d %d %d\n", threshold, w.markUS, us, delta, w.current, w.updates)
++		}
+@@ -543,0 +576,2 @@
++	markUS  int64
++	markRX  uint64
+@@ -765,0 +800,3 @@
++	if *boostMbps != 0 && ((*boostMbps != 7000 && *boostMbps != 8000) || !*checkUploads || *openingKiB != 1536) {
++		log.Fatal("invalid early lift configuration")
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -13,0 +14,28 @@
++func TestBoostWindow(t *testing.T) {
++	for _, tc := range []struct {
++		initial, threshold int
++		us                 int64
++		bytes              uint64
++		want               int
++	}{
++		{2432, 7000, 140000, 122499999, 3200},
++		{2432, 7000, 140000, 122500000, 2432},
++		{2432, 7000, 140000, 139999999, 2432},
++		{2432, 8000, 140000, 139999999, 3200},
++		{2432, 8000, 140000, 140000000, 2432},
++		{2432, 8000, 140000, 140000001, 2432},
++		{1536, 8000, 140000, 90000000, 2432},
++		{2432, 0, 140000, 90000000, 2432},
++		{2432, 8000, 99999, 90000000, 2432},
++		{2432, 8000, 100000, 90000000, 3200},
++	} {
++		if got := boostWindow(tc.initial, tc.threshold, tc.us, tc.bytes); got != tc.want {
++			t.Fatalf("got %d for %+v", got, tc)
++		}
++	}
++	w := liftWindow{current: 3200, pending: true}
++	if w.next(3200, 250000, 200000000, 10000000, 40000000) != 3200 {
++		t.Fatal("exceeded the adaptive window after a boost")
++	}
++}
++

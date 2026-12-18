@@ -1,0 +1,122 @@
+--- a/main.go
++++ b/main.go
+@@ -695,0 +696,49 @@
++// VM only. Compare the same idle-flow detector with and without a reset.
++// The detector sees only the relay's own TCP counters, never the probe schedule.
++var rejoin = flag.Int("lab-rejoin", -1, "reset expanded downloads on renewed activity")
++
++func (w *liftWindow) canWatch() bool {
++	return w.initial == 896 && w.current > 2560 && w.watch == nil && !w.last.IsZero()
++}
++
++func (w *liftWindow) resume(apply bool, group map[*net.TCPConn]struct{}, set func(*net.TCPConn, int, int) error) int {
++	if !apply {
++		return 0
++	}
++	for c := range group {
++		if err := set(c, 3840<<10, 2304); err != nil {
++			log.Fatal(err)
++		}
++	}
++	// Ordinary growth may resume on the next tick. Keep its write count
++	// separate from the eight verified socket resets recorded in WAKE.
++	w.current = 2304
++	w.pending = false
++	return len(group)
++}
++
++func (s *downloadSet) pollIdle(w *liftWindow, quiet map[*net.TCPConn]uint64, tick int, since int64) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.lift != w {
++		return
++	}
++	for c, before := range quiet {
++		n, err := received(c)
++		if err != nil || n < before {
++			log.Fatalf("invalid resume counter: %v", err)
++		}
++		if n == before {
++			continue
++		}
++		port := c.RemoteAddr().(*net.TCPAddr).Port
++		start, prior := monoUS(), w.current
++		writes := w.resume(*rejoin == 1, s.members, setWindowSize)
++		fmt.Printf("WAKE %d %d %d %d %d %d %d %d %d %d %d %d\n",
++			tick, w.checks, port, before, n, *sampleEpoch, since, start, monoUS(), prior, w.current, writes)
++		w.watch = nil
++		return
++	}
++	w.watch.Reset(4 * time.Millisecond)
++}
++
+@@ -696,0 +746 @@
++	watch   *time.Timer
+@@ -780,0 +831 @@
++	var quiet map[*net.TCPConn]uint64
+@@ -788,0 +840,6 @@
++		if delta == 0 && w.canWatch() {
++			if quiet == nil {
++				quiet = make(map[*net.TCPConn]uint64)
++			}
++			quiet[c] = n
++		}
+@@ -828,0 +886,4 @@
++	if len(quiet) > 0 {
++		tick, since := w.checks, monoUS()
++		w.watch = time.AfterFunc(4*time.Millisecond, func() { s.pollIdle(w, quiet, tick, since) })
++	}
+@@ -861,0 +923,3 @@
++		if w.watch != nil {
++			w.watch.Stop()
++		}
+@@ -1142,0 +1207,4 @@
++		if *capacity != 1 || (*rejoin != 0 && *rejoin != 1) {
++			log.Fatal("invalid rejoin trial")
++		}
++		fmt.Printf("REJOIN %d\n", *rejoin)
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,42 @@
++
++func TestRejoin(t *testing.T) {
++	w := &liftWindow{initial: 896, current: 3200, pending: true}
++	if w.canWatch() {
++		t.Fatal("no earlier sample")
++	}
++	w.last = time.Now()
++	for _, initial := range []int{896, 1536} {
++		for _, size := range []int{2432, 2560, 2592, 3200} {
++			w.current, w.initial = size, initial
++			if w.canWatch() != (initial == 896 && size > 2560) {
++				t.Fatal("incorrect monitoring threshold")
++			}
++		}
++	}
++	w.initial = 896
++	w.watch = new(time.Timer)
++	if w.canWatch() {
++		t.Fatal("already watching")
++	}
++	group := make(map[*net.TCPConn]struct{})
++	for i := 0; i < 8; i++ {
++		group[new(net.TCPConn)] = struct{}{}
++	}
++	seen := make(map[*net.TCPConn]bool)
++	check := func(c *net.TCPConn, size, kib int) error {
++		if _, ok := group[c]; !ok || seen[c] || size != 3840<<10 || kib != 2304 {
++			t.Fatal("wrong socket or window")
++		}
++		seen[c] = true
++		return nil
++	}
++	if w.resume(false, group, check) != 0 || len(seen) != 0 || w.current != 3200 || !w.pending {
++		t.Fatal("control changed")
++	}
++	if w.resume(true, group, check) != 8 || len(seen) != 8 || w.current != 2304 || w.pending {
++		t.Fatal("reset incomplete")
++	}
++	// A timer that was already firing on group teardown must not touch a socket.
++	s := &downloadSet{lift: new(liftWindow)}
++	s.pollIdle(w, map[*net.TCPConn]uint64{nil: 0}, 1, 1)
++}

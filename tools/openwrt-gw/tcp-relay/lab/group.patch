@@ -1,0 +1,147 @@
+--- a/main.go
++++ b/main.go
+@@ -109 +109,6 @@
+-		_, err := io.Copy(dst, src)
++		var err error
++		if *groupKiB != 0 && src == upstream {
++			err = copyDownload(dst, src)
++		} else {
++			_, err = io.Copy(dst, src)
++		}
+@@ -334,0 +340,61 @@
++// VM only. Track WAN-to-LAN transfers that have delivered at least 64 KiB.
++// A completed download leaves immediately even if the upload half stays open.
++var groupKiB = flag.Int("lab-group-kib", 0, "WAN receive buffer in KiB for overlapping downloads")
++
++type downloadSet struct {
++	mu                    sync.Mutex
++	members               map[*net.TCPConn]struct{}
++	peak, shrunk, widened int
++}
++
++var downloads = downloadSet{members: make(map[*net.TCPConn]struct{})}
++
++func (s *downloadSet) change(conn *net.TCPConn, join bool, kib int, resize func(*net.TCPConn, int) error) error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if join {
++		s.members[conn] = struct{}{}
++	} else {
++		delete(s.members, conn)
++	}
++	n := len(s.members)
++	s.peak = max(s.peak, n)
++	// Only scan the whole set at the threshold. A later arrival joins on its own.
++	if (n == 8 && join) || (n == 7 && !join) {
++		size := 32 << 20
++		if join {
++			size = kib << 10
++		}
++		for c := range s.members {
++			if err := resize(c, size); err != nil {
++				return err
++			}
++			if join {
++				s.shrunk++
++			} else {
++				s.widened++
++			}
++		}
++	} else if n > 8 && join {
++		if err := resize(conn, kib<<10); err != nil {
++			return err
++		}
++		s.shrunk++
++	}
++	return nil
++}
++
++func copyDownload(dst, src *net.TCPConn) error {
++	if _, err := io.CopyN(dst, src, 64<<10); err != nil {
++		if err == io.EOF {
++			return nil
++		}
++		return err
++	}
++	err := downloads.change(src, true, *groupKiB, setReceiveSize)
++	if err == nil {
++		_, err = io.Copy(dst, src)
++	}
++	return errors.Join(err, downloads.change(src, false, *groupKiB, setReceiveSize))
++}
++
+@@ -394,0 +461,8 @@
++	if *groupKiB != 0 {
++		if *groupKiB < 2048 || *groupKiB > 8192 || *rampKiB != 0 {
++			log.Fatal("invalid download group size or simultaneous ramp")
++		}
++		defer func() {
++			fmt.Printf("GROUP %d %d %d %d %d\n", *groupKiB, downloads.peak, downloads.shrunk, downloads.widened, len(downloads.members))
++		}()
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,63 @@
++
++func TestDownloadGroup(t *testing.T) {
++	s := downloadSet{members: make(map[*net.TCPConn]struct{})}
++	var conns [10]net.TCPConn
++	sizes := map[*net.TCPConn]int{}
++	resize := func(c *net.TCPConn, size int) error { sizes[c] = size; return nil }
++	step := func(i int, join bool) {
++		t.Helper()
++		if err := s.change(&conns[i], join, 3072, resize); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for i := 0; i < 7; i++ {
++		step(i, true)
++	}
++	if len(sizes) != 0 {
++		t.Fatal("too early")
++	}
++	for i := 7; i < 10; i++ {
++		step(i, true)
++	}
++	for i := range conns {
++		if sizes[&conns[i]] != 3<<20 {
++			t.Fatalf("wrong size on socket %d", i)
++		}
++	}
++	step(5, false)
++	step(1, false)
++	if s.widened != 0 || s.shrunk != 10 {
++		t.Fatal("eight still active")
++	}
++	step(7, false)
++	if s.widened != 7 || s.peak != 10 {
++		t.Fatal("failed to widen")
++	}
++	for c := range s.members {
++		if sizes[c] != 32<<20 {
++			t.Fatal("small window after group dispersed")
++		}
++	}
++	step(7, true)
++	if s.shrunk != 18 {
++		t.Fatal("did not re-arm")
++	}
++	for i := range conns {
++		if i != 1 && i != 5 {
++			step(i, false)
++		}
++	}
++	if len(s.members) != 0 || s.widened != 14 {
++		t.Fatal("leaked members")
++	}
++}
++
++func TestGroupShortResponse(t *testing.T) {
++	old := *groupKiB
++	*groupKiB = 3072
++	defer func() { *groupKiB = old }()
++	TestRelayHalfClose(t)
++	if downloads.peak != 0 {
++		t.Fatal("short response counted as bulk download")
++	}
++}

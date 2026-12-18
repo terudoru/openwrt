@@ -1,0 +1,109 @@
+--- a/main.go
++++ b/main.go
+@@ -17,0 +18,1 @@
++	"slices"
+@@ -464,0 +466,14 @@
++// VM only. Rank by the order that each download reaches the 64 KiB mark.
++var rankKiB = flag.Int("lab-rank-kib", 0, "opening clamp for the first four downloads during uploads")
++
++func ranked(initial int) bool {
++	return initial == 1024 || initial == 1280 || initial == 1792
++}
++
++func rankWindow(initial, position int) int {
++	if ranked(initial) && position > 4 {
++		return 2432
++	}
++	return initial
++}
++
+@@ -492,0 +508,3 @@
++		if *rankKiB != 0 {
++			chosen = *rankKiB
++		}
+@@ -498,0 +517,6 @@
++	if ranked(initial) {
++		if elapsed >= 120000 {
++			return 2432
++		}
++		return initial
++	}
+@@ -526,1 +550,4 @@
+-		for c := range s.members {
++		for i, c := range s.order {
++			if rankWindow(w.initial, i+1) == next {
++				continue
++			}
+@@ -619,0 +647,1 @@
++	order                 []*net.TCPConn
+@@ -633,0 +662,1 @@
++		s.order = append(s.order, conn)
+@@ -635,0 +665,3 @@
++		if i := slices.Index(s.order, conn); i >= 0 {
++			s.order = slices.Delete(s.order, i, i+1)
++		}
+@@ -646,0 +679,8 @@
++		// A ninth member cancels the timer. Restore any pending reductions now.
++		if n > 8 && ranked(w.current) {
++			for _, c := range s.order[:4] {
++				if err := setWindowSize(c, 3840<<10, 2432); err != nil {
++					return err
++				}
++			}
++		}
+@@ -658,1 +698,9 @@
+-					return setWindowSize(c, size, initial)
++					position := slices.Index(s.order, c) + 1
++					window := rankWindow(initial, position)
++					if err := setWindowSize(c, size, window); err != nil {
++						return err
++					}
++					if *checkUploads {
++						fmt.Printf("RANK %d %d %d\n", c.RemoteAddr().(*net.TCPAddr).Port, position, window)
++					}
++					return nil
+@@ -765,0 +814,3 @@
++	if *rankKiB != 0 && (!ranked(*rankKiB) || !*checkUploads || *openingKiB != 1536) {
++		log.Fatal("invalid ranked opening")
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -13,0 +14,33 @@
++func TestRankWindow(t *testing.T) {
++	for _, initial := range []int{1024, 1280, 1792, 1536, 2432} {
++		for i := 1; i <= 8; i++ {
++			want := initial
++			if initial != 1536 && i > 4 {
++				want = 2432
++			}
++			if rankWindow(initial, i) != want {
++				t.Fatal(initial, i, want)
++			}
++		}
++		if initial != 1536 && (openingWindow(initial, 119999, 16<<20) != initial ||
++			openingWindow(initial, 120000, 64<<10) != 2432) {
++			t.Fatal("wrong restore time", initial)
++		}
++	}
++	var conns [9]net.TCPConn
++	s := downloadSet{members: make(map[*net.TCPConn]struct{})}
++	change := func(i int, add bool) {
++		t.Helper()
++		if err := s.change(&conns[i], add, 3840, func(*net.TCPConn, int) error { return nil }); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for i := range conns {
++		change(i, true)
++	}
++	change(2, false)
++	if len(s.order) != 8 || s.order[3] != &conns[4] || s.order[7] != &conns[8] {
++		t.Fatal("stale download order")
++	}
++}
++
+@@ -492,0 +526,4 @@
++	old := *rankKiB
++	defer func() { *rankKiB = old }()
++	*rankKiB = 1280
++	check(1280)

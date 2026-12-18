@@ -1,0 +1,131 @@
+--- a/main.go
++++ b/main.go
+@@ -407,0 +408,4 @@
++	return setWindowSize(conn, size, *clampKiB)
++}
++
++func setWindowSize(conn *net.TCPConn, size, kib int) error {
+@@ -429,1 +433,1 @@
+-		window := receiveWindow(size, *clampKiB)
++		window := receiveWindow(size, kib)
+@@ -448,0 +453,14 @@
++// VM only. One four-step transition per group, cancelled as soon as it disperses.
++var stageMS = flag.Int("lab-stage-ms", 0, "group window step interval in milliseconds")
++
++const firstKiB = 896
++
++type windowStage struct {
++	started  time.Time
++	current  int
++	timer    *time.Timer
++	steps    int
++	updated  int
++	finishUS int64
++}
++
+@@ -452,0 +471,1 @@
++	stage                 *windowStage
+@@ -456,0 +476,29 @@
++// Both the timer and the join/leave path hold mu when applying socket changes.
++func (s *downloadSet) resize(conn *net.TCPConn, size int) error {
++	if s.stage != nil {
++		return setWindowSize(conn, size, s.stage.current)
++	}
++	return setReceiveSize(conn, size)
++}
++
++func (s *downloadSet) advance(w *windowStage, resize func(*net.TCPConn, int) error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.stage != w || w.steps == 4 {
++		return
++	}
++	w.current += 384
++	for c := range s.members {
++		if err := resize(c, 3840<<10); err != nil {
++			log.Fatal(err)
++		}
++		w.updated++
++	}
++	w.steps++
++	if w.steps == 4 {
++		w.finishUS = time.Since(w.started).Microseconds()
++		return
++	}
++	w.timer = time.AfterFunc(time.Duration(*stageMS)*time.Millisecond, func() { s.advance(w, resize) })
++}
++
+@@ -471,0 +520,9 @@
++			if *stageMS != 0 {
++				s.stage = &windowStage{started: time.Now(), current: firstKiB}
++			}
++		} else if w := s.stage; w != nil {
++			if w.timer != nil {
++				w.timer.Stop()
++			}
++			s.stage = nil
++			fmt.Printf("STAGE %d %d %d %d %d\n", *stageMS, w.steps, w.updated, w.current, w.finishUS)
+@@ -482,0 +540,3 @@
++		if w := s.stage; w != nil {
++			w.timer = time.AfterFunc(time.Duration(64+*stageMS)*time.Millisecond, func() { s.advance(w, resize) })
++		}
+@@ -499,1 +559,1 @@
+-	err := downloads.change(src, true, *groupKiB, setReceiveSize)
++	err := downloads.change(src, true, *groupKiB, downloads.resize)
+@@ -503,1 +563,1 @@
+-	return errors.Join(err, downloads.change(src, false, *groupKiB, setReceiveSize))
++	return errors.Join(err, downloads.change(src, false, *groupKiB, downloads.resize))
+@@ -565,0 +626,3 @@
++	if *stageMS != 0 && (*clampKiB != 2432 || (*stageMS != 16 && *stageMS != 32 && *stageMS != 64)) {
++		log.Fatal("invalid group window steps")
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -334,0 +335,47 @@
++
++func TestWindowStage(t *testing.T) {
++	old := *stageMS
++	*stageMS = 60000 // Advance explicitly, without relying on the scheduler.
++	defer func() { *stageMS = old }()
++	s := downloadSet{members: make(map[*net.TCPConn]struct{})}
++	var windows []int
++	resize := func(_ *net.TCPConn, size int) error {
++		if s.stage != nil {
++			windows = append(windows, s.stage.current)
++		} else if size != 32<<20 {
++			t.Fatalf("bad recovery size %d", size)
++		}
++		return nil
++	}
++	var conns [8]net.TCPConn
++	change := func(i int, join bool) {
++		if err := s.change(&conns[i], join, 3840, resize); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for i := range conns {
++		change(i, true)
++	}
++	stale := s.stage
++	change(0, false)
++	windows = nil
++	change(0, true)
++	s.advance(stale, resize)
++	w := s.stage
++	for i := 0; i < 5; i++ {
++		w.timer.Stop()
++		s.advance(w, resize)
++	}
++	if len(windows) != 40 || w.steps != 4 || w.updated != 32 {
++		t.Fatal("missing or extra transitions")
++	}
++	for i, value := range windows {
++		if value != 896+i/8*384 {
++			t.Fatalf("unexpected clamp %d at %d", value, i)
++		}
++	}
++	change(1, false)
++	if s.stage != nil || s.widened != 14 {
++		t.Fatal("group did not recover")
++	}
++}

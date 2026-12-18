@@ -1,0 +1,61 @@
+--- a/main.go
++++ b/main.go
+@@ -634,0 +635,16 @@
++// VM only. Use the fraction of time left to spread the last increase
++// across multiple polls. The unmodified byte-based ramp is the floor.
++var rescueMS = flag.Int("lab-rescue-ms", 0, "blend the final duplex opening step over this many ms")
++
++func rescueWindow(base, ms int, us int64) int {
++	span := int64(ms) * 1000
++	left := int64(240000) - us
++	if span <= 0 || left >= span {
++		return base
++	}
++	if left <= 0 {
++		return 2240
++	}
++	return base + int(int64(2240-base)*(span-left)/span)
++}
++
+@@ -655,0 +672 @@
++			next = rescueWindow(next, *rescueMS, us)
+@@ -663,0 +681,4 @@
++		var begin int64
++		if w.initial == 896 && next == 2240 {
++			begin = monoUS()
++		}
+@@ -668,0 +690,3 @@
++		}
++		if begin != 0 {
++			fmt.Printf("RAMP_END %d %d %d %d\n", tick, *sampleEpoch, begin, monoUS())
+@@ -1122,0 +1147,4 @@
++		if *staggerMS != 0 || (*rescueMS != 0 && *rescueMS != 32 && *rescueMS != 64) {
++			log.Fatal("invalid opening blend")
++		}
++		fmt.Printf("RESCUE %d\n", *rescueMS)
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,23 @@
++
++func TestRescueWindow(t *testing.T) {
++	for _, ms := range []int{32, 64} {
++		span := int64(ms * 1000)
++		for _, base := range []int{896, 1664, 2047, 2120, 2239, 2240} {
++			if rescueWindow(base, ms, 240000-span) != base ||
++				rescueWindow(base, ms, 240000-span/2) != (base+2240)/2 ||
++				rescueWindow(base, ms, 240000) != 2240 ||
++				rescueWindow(base, ms, 241000) != 2240 {
++				t.Fatalf("incorrect blend from %d over %d ms", base, ms)
++			}
++		}
++		previous := 896
++		for us := int64(0); us <= 242000; us += 1000 {
++			base := taperWindow(32, 256, us, uint64(us)*640)
++			next := rescueWindow(base, ms, us)
++			if next < previous || next < base || next > 2240 || rescueWindow(base, 0, us) != base {
++				t.Fatalf("non-monotonic growth or changed control at %d us", us)
++			}
++			previous = next
++		}
++	}
++}

@@ -1,0 +1,91 @@
+--- a/main.go
++++ b/main.go
+@@ -541,0 +542,9 @@
++// Only the third policy gives the enlarged group window extra buffer space.
++// Keep the original 32 MiB ungrouped receive path and the initial ramp intact.
++func flightBuffer(kib int) int {
++	if *flight8 == 2 && kib > 2432 && kib <= 3200 {
++		return kib * 2
++	}
++	return 3840
++}
++
+@@ -542,0 +552,3 @@
++	if kib > 2432 && kib <= 3200 && size == flightBuffer(kib)<<10 {
++		return kib << 10
++	}
+@@ -700,0 +713,2 @@
++var flight8 = flag.Int("lab-flight8", 0, "0: reference, 1: balanced growth, 2: also grow the receive buffers")
++
+@@ -701,0 +716 @@
++	even    bool
+@@ -712,2 +727 @@
+-// The startup window identifies concurrent uploads. Leave isolated downloads
+-// and all control runs on the original two-sample decision.
++// Give a group with no fast member a separate two-sample test.
+@@ -716,0 +731,10 @@
++	// No knowledge of the emulator's delay or timing. Require eight active
++	// streams and two consecutive samples with no flow reaching 1.15 Gb/s.
++	balanced := *flight8 != 0 && w.current >= 2432 && total*8 >= 6000*us &&
++		low*8 >= 500*us && high*8 < 1150*us
++	grow := w.even && balanced && w.current < limit
++	w.even = balanced && !grow
++	if grow {
++		w.pending = false
++		return min(w.current+128, limit)
++	}
+@@ -774,0 +799 @@
++			buf := flightBuffer(next)
+@@ -776 +801 @@
+-				if err := setWindowSize(c, 3840<<10, next); err != nil {
++				if err := setWindowSize(c, buf<<10, next); err != nil {
+@@ -780,0 +806 @@
++			fmt.Printf("FLIGHT_BUF %d %d %d\n", w.checks, next, buf)
+@@ -1099,0 +1126,4 @@
++		if *downloadRatio != 64 || *flight8 < 0 || *flight8 > 2 {
++			log.Fatal("invalid eight-flow recovery settings")
++		}
++		fmt.Printf("FLIGHT8 %d\n", *flight8)
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,40 @@
++
++func TestFlight8(t *testing.T) {
++	old := *flight8
++	defer func() { *flight8 = old }()
++	for _, initial := range []int{896, 1536} {
++		for _, policy := range []int{0, 1, 2} {
++			*flight8 = policy
++			for window := 2240; window <= 3200; window += 32 {
++				want := 3840
++				if policy == 2 && window > 2432 {
++					want = 2 * window
++				}
++				if flightBuffer(window) != want || receiveWindow(want<<10, window) != window<<10 ||
++					receiveWindow(32<<20, window) != 24<<20 {
++					t.Fatalf("unexpected buffer or clamp for policy %d at %d", policy, window)
++				}
++			}
++			w := liftWindow{initial: initial, current: 2432}
++			check := func(total, slow, fast uint64, want int) {
++				t.Helper()
++				w.current = w.next(3200, 250000, 31250*total, 31250*slow, 31250*fast)
++				if w.current != want {
++					t.Fatalf("initial=%d policy=%d got %d, want %d", initial, policy, w.current, want)
++				}
++			}
++			for _, reset := range [][3]uint64{{7900, 499, 1100}, {5999, 700, 900}, {9200, 1150, 1150}} {
++				check(8000, 950, 1050, 2432)
++				check(reset[0], reset[1], reset[2], 2432)
++			}
++			check(6000, 500, 1000, 2432)
++			check(8500, 950, 1149, 2432+128*min(policy, 1))
++			check(8000, 950, 1050, 2432+128*min(policy, 1))
++			w.current = 3136
++			check(8000, 950, 1050, 3136+64*min(policy, 1))
++			w.current = 3200
++			check(8000, 950, 1050, 3200)
++			check(8000, 950, 1050, 3200)
++		}
++	}
++}

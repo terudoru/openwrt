@@ -1,5 +1,9 @@
 ![OpenWrt logo](include/logo.png)
 
+## WAN 高速化の検証用フォーク
+
+OpenWrt 25.12.6 x86/64 を基に、BBRv3 と透過 TCP リレーを隔離 VM で検証しています。[変更内容・ビルド手順・測定結果](tools/openwrt-gw/README.md)を参照してください。通常のファームウェアには自動適用されません。
+
 OpenWrt Project is a Linux operating system targeting embedded devices. Instead
 of trying to create a single, static firmware, OpenWrt provides a fully
 writable filesystem with package management. This frees you from the

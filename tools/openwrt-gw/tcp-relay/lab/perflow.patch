@@ -1,0 +1,94 @@
+--- a/main.go
++++ b/main.go
+@@ -523,0 +524,13 @@
++// This patch is specific to the per-flow comparison. Trace every arm.
++var perFlow = flag.Bool("lab-per-flow", false, "start opening each window on its own byte count")
++
++func nextOpening(initial, current, step int, elapsed int64, least, own uint64, individual bool) int {
++	if initial != 1408 {
++		return openingWindow(initial, elapsed, least)
++	}
++	if individual {
++		least = own
++	}
++	return riseWindow(current, step, elapsed, least)
++}
++
+@@ -536,0 +550,1 @@
++		w.bytes[c] = value
+@@ -541,13 +555,18 @@
+-	next := openingWindow(w.initial, us, least)
+-	if w.initial == 1408 {
+-		next = riseWindow(w.current, *riseKiB, us, least)
+-	}
+-	if next != w.current {
+-		for c := range s.members {
+-			if err := setWindowSize(c, 3840<<10, next); err != nil {
+-				log.Fatal(err)
+-			}
+-			writes++
+-		}
+-		w.current = next
+-	}
++	var trace strings.Builder
++	fmt.Fprintf(&trace, "PERFLOW %d", tick)
++	lowest := 2432
++	for c := range s.members {
++		old := w.clamps[c]
++		next := nextOpening(w.initial, old, *riseKiB, us, least, w.bytes[c], *perFlow)
++		if next != old {
++			if err := setWindowSize(c, 3840<<10, next); err != nil {
++				log.Fatal(err)
++			}
++			writes++
++			w.clamps[c] = next
++		}
++		lowest = min(lowest, next)
++		fmt.Fprintf(&trace, " %d %d %d", c.RemoteAddr().(*net.TCPAddr).Port, w.bytes[c], next)
++	}
++	w.current = lowest
++	fmt.Println(trace.String())
+@@ -562,0 +582,1 @@
++	clamps  map[*net.TCPConn]int
+@@ -702,0 +723,4 @@
++			w.clamps = make(map[*net.TCPConn]int, n)
++			for c := range s.members {
++				w.clamps[c] = initial
++			}
+@@ -785,0 +810,3 @@
++	if *perFlow && *riseKiB != 64 && *riseKiB != 256 {
++		log.Fatal("invalid per-flow step")
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -535,0 +536,30 @@
++
++func TestPerFlowOpening(t *testing.T) {
++	for _, step := range []int{64, 256} {
++		for _, individual := range []bool{false, true} {
++			a, b := 1408, 1408
++			for tick := 1; tick <= 24; tick++ {
++				us := int64(tick * 10000)
++				a = nextOpening(1408, a, step, us, 2<<20-1, 2<<20, individual)
++				b = nextOpening(1408, b, step, us, 2<<20-1, 2<<20-1, individual)
++				wantA, wantB := 1408, 1408
++				if individual {
++					wantA = min(2432, 1408+step*tick)
++				}
++				if tick == 24 {
++					wantA, wantB = 2432, 2432
++				}
++				if a != wantA || b != wantB {
++					t.Fatalf("step %d individual %v tick %d got %d/%d", step, individual, tick, a, b)
++				}
++			}
++			if nextOpening(1408, 1408, step, 120000, 2<<20, 2<<20, individual) != 1408+step {
++				t.Fatal("threshold did not start both policies")
++			}
++			if nextOpening(1536, 1536, step, 90000, 4<<20-1, 12<<20, individual) != 1536 ||
++				nextOpening(1536, 1536, step, 90000, 4<<20, 12<<20, individual) != 2112 {
++				t.Fatal("download-only policy changed")
++			}
++		}
++	}
++}

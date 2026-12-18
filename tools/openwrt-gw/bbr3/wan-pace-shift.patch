@@ -1,0 +1,127 @@
+--- a/net/ipv4/tcp_bbr.c
++++ b/net/ipv4/tcp_bbr.c
+@@ -614 +614,106 @@
+-static u32 bbr_tso_segs_generic(struct sock *sk, unsigned int mss_now,
++/* Isolated relay lab. Keep the default pacing shift on all non-WAN sockets.
++ * Both TCP Small Queues and BBR use this shift. Count TSO sizing decisions,
++ * not transmitted packets, and detect unexpected shifts on the test sockets.
++ */
++static unsigned int lab_pace_shift __read_mostly = 10;
++module_param_named(lab_pace_shift, lab_pace_shift, uint, 0600);
++static DEFINE_PER_CPU(unsigned long, lab_shift_init);
++static DEFINE_PER_CPU(unsigned long, lab_shift_calls);
++static DEFINE_PER_CPU(unsigned long, lab_shift_segs);
++static DEFINE_PER_CPU(unsigned long, lab_shift_errors);
++
++static int lab_read_shift(char *buf, const struct kernel_param *kp)
++{
++	unsigned long init = 0, calls = 0, segs = 0, errors = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		init += READ_ONCE(per_cpu(lab_shift_init, cpu));
++		calls += READ_ONCE(per_cpu(lab_shift_calls, cpu));
++		segs += READ_ONCE(per_cpu(lab_shift_segs, cpu));
++		errors += READ_ONCE(per_cpu(lab_shift_errors, cpu));
++	}
++	return scnprintf(buf, PAGE_SIZE, "%lu %lu %lu %lu\n", init, calls, segs, errors);
++}
++
++static const struct kernel_param_ops lab_shift_ops = { .get = lab_read_shift };
++module_param_cb(lab_shift_stats, &lab_shift_ops, NULL, 0400);
++
++static void lab_set_shift(struct sock *sk)
++{
++	unsigned int shift;
++
++	if (inet_csk(sk)->icsk_ca_ops != &lab_m[1])
++		return;
++	shift = READ_ONCE(lab_pace_shift);
++	this_cpu_inc(lab_shift_init);
++	if (READ_ONCE(sk->sk_pacing_shift) != 10 ||
++	    (shift != 9 && shift != 10 && shift != 12 && shift != 13)) {
++		this_cpu_inc(lab_shift_errors);
++		return;
++	}
++	if (shift != 10)
++		WRITE_ONCE(sk->sk_pacing_shift, shift);
++}
++
++/* A request-only connection stays at the default. On bulk uploads
++ * count TCP bytes sent (including retransmissions) at TSO decisions.
++ */
++static unsigned int lab_start_mib __read_mostly;
++module_param_named(lab_start_mib, lab_start_mib, uint, 0600);
++static DEFINE_PER_CPU(unsigned long, lab_start_enter);
++static DEFINE_PER_CPU(unsigned long, lab_start_exit);
++static DEFINE_PER_CPU(unsigned long, lab_start_calls);
++static DEFINE_PER_CPU(unsigned long, lab_start_enter_bytes);
++static DEFINE_PER_CPU(unsigned long, lab_start_exit_bytes);
++
++static int lab_read_start(char *buf, const struct kernel_param *kp)
++{
++	unsigned long enter = 0, exit = 0, calls = 0, first = 0, last = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		enter += READ_ONCE(per_cpu(lab_start_enter, cpu));
++		exit += READ_ONCE(per_cpu(lab_start_exit, cpu));
++		calls += READ_ONCE(per_cpu(lab_start_calls, cpu));
++		first += READ_ONCE(per_cpu(lab_start_enter_bytes, cpu));
++		last += READ_ONCE(per_cpu(lab_start_exit_bytes, cpu));
++	}
++	return scnprintf(buf, PAGE_SIZE, "%lu %lu %lu %lu %lu\n",
++			 enter, exit, calls, first, last);
++}
++
++static const struct kernel_param_ops lab_start_ops = { .get = lab_read_start };
++module_param_cb(lab_start_stats, &lab_start_ops, NULL, 0400);
++
++static unsigned int lab_apply_start(struct sock *sk)
++{
++	unsigned int mib = READ_ONCE(lab_start_mib);
++	unsigned int shift = READ_ONCE(lab_pace_shift);
++	u64 sent;
++
++	if (!mib)
++		return shift;
++	if (shift != 10 || (mib != 2 && mib != 16)) {
++		this_cpu_inc(lab_shift_errors);
++		return shift;
++	}
++	sent = tcp_sk(sk)->bytes_sent;
++	if (sent >= 64 * 1024 && sent < ((u64)mib << 20)) {
++		shift = 9;
++		this_cpu_inc(lab_start_calls);
++	}
++	if (READ_ONCE(sk->sk_pacing_shift) != shift) {
++		if (shift == 9) {
++			this_cpu_inc(lab_start_enter);
++			this_cpu_add(lab_start_enter_bytes, sent);
++		} else {
++			this_cpu_inc(lab_start_exit);
++			this_cpu_add(lab_start_exit_bytes, sent);
++		}
++		WRITE_ONCE(sk->sk_pacing_shift, shift);
++	}
++	return shift;
++}
++
++static u32 bbr_tso_segs_generic(struct sock *sk, unsigned int mss_now,
+@@ -643 +748,11 @@
+-	return bbr_tso_segs_generic(sk, mss_now, sk->sk_gso_max_size);
++	bool wan = inet_csk(sk)->icsk_ca_ops == &lab_m[1];
++	unsigned int desired = wan ? lab_apply_start(sk) : 10;
++	u32 segs = bbr_tso_segs_generic(sk, mss_now, sk->sk_gso_max_size);
++
++	if (wan) {
++		this_cpu_inc(lab_shift_calls);
++		this_cpu_add(lab_shift_segs, segs);
++		if (READ_ONCE(sk->sk_pacing_shift) != desired)
++			this_cpu_inc(lab_shift_errors);
++	}
++	return segs;
+@@ -2217 +2332,2 @@
+-	bbr->initialized = 1;
++	lab_set_shift(sk);
++	bbr->initialized = 1;

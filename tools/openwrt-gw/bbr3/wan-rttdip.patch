@@ -1,0 +1,52 @@
+--- a/net/ipv4/tcp_bbr.c
++++ b/net/ipv4/tcp_bbr.c
+@@ -521,0 +522,43 @@
++/* Isolated WAN sockets only. Count each armed ProbeRTT timer once.
++ * The flight-size test, probe interval and full-round test stay intact.
++ */
++static bool lab_rttdip_guard __read_mostly;
++module_param_named(lab_rttdip_guard, lab_rttdip_guard, bool, 0600);
++static DEFINE_PER_CPU(unsigned long, lab_rttdip_total);
++static DEFINE_PER_CPU(unsigned long, lab_rttdip_eligible);
++static DEFINE_PER_CPU(unsigned long, lab_rttdip_changed);
++
++static int lab_read_rttdip(char *buf, const struct kernel_param *kp)
++{
++	unsigned long total = 0, eligible = 0, changed = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		total += READ_ONCE(per_cpu(lab_rttdip_total, cpu));
++		eligible += READ_ONCE(per_cpu(lab_rttdip_eligible, cpu));
++		changed += READ_ONCE(per_cpu(lab_rttdip_changed, cpu));
++	}
++	return scnprintf(buf, PAGE_SIZE, "%lu %lu %lu\n", total, eligible, changed);
++}
++
++static const struct kernel_param_ops lab_rttdip_ops = { .get = lab_read_rttdip };
++module_param_cb(lab_rttdip_stats, &lab_rttdip_ops, NULL, 0400);
++
++static u32 lab_probe_rtt_ms(struct sock *sk)
++{
++	const struct bbr *bbr = inet_csk_ca(sk);
++
++	if (inet_csk(sk)->icsk_ca_ops == &lab_m[1]) {
++		this_cpu_inc(lab_rttdip_total);
++		/* Keep at least four minimum RTTs even with the shorter timer. */
++		if (bbr->min_rtt_us && bbr->min_rtt_us <= 20000) {
++			this_cpu_inc(lab_rttdip_eligible);
++			if (READ_ONCE(lab_rttdip_guard)) {
++				this_cpu_inc(lab_rttdip_changed);
++				return 80;
++			}
++		}
++	}
++	return bbr_param(sk, probe_rtt_mode_ms);
++}
++
+@@ -1015 +1058 @@
+-		/* Maintain min packets in flight for max(200 ms, 1 round). */
++		/* Stay at low inflight for the selected timer and at least one round. */
+@@ -1019 +1062 @@
+-				msecs_to_jiffies(bbr_param(sk, probe_rtt_mode_ms));
++				msecs_to_jiffies(lab_probe_rtt_ms(sk));

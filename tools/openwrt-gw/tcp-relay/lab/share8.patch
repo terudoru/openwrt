@@ -1,0 +1,202 @@
+--- a/main.go
++++ b/main.go
+@@ -896,0 +897,116 @@
++// Try one redistribution at the common ceiling. The labels identify
++// sockets for logging only. Neither the workload nor the clock is an input.
++func shareTargets(delta map[int]uint64, us uint64) map[int]int {
++	if len(delta) != 8 || us == 0 {
++		return nil
++	}
++	var total uint64
++	slow, fast := 0, 0
++	for _, n := range delta {
++		if n == 0 {
++			return nil
++		}
++		total += n
++		if n*8 < 900*us {
++			slow++
++		} else if n*8 >= 1500*us {
++			fast++
++		}
++	}
++	if total*8 >= 8500*us || slow == 0 || fast == 0 {
++		return nil
++	}
++	// Each slow/fast pair transfers the same number of KiB. Thus no
++	// socket moves by more than 64 KiB per sample and even the rounding cancels.
++	step := 64 / max(slow, fast)
++	targets := make(map[int]int, 8)
++	for port, n := range delta {
++		size := 3200
++		if n*8 < 900*us {
++			size -= step * fast
++		} else if n*8 >= 1500*us {
++			size += step * slow
++		}
++		targets[port] = size
++	}
++	return targets
++}
++
++func shareRecovered(targets map[int]int, delta map[int]uint64, us uint64) bool {
++	for port, kib := range targets {
++		if kib < 3200 && delta[port]*8 >= 900*us {
++			return true
++		}
++	}
++	return false
++}
++
++// Stop increasing a window when its recipient slows down or the
++// aggregate rate is already close to line rate.
++func shareGrow(targets map[int]int, delta map[int]uint64, us uint64, steps int) bool {
++	if steps >= 6 {
++		return false
++	}
++	var total uint64
++	for port, n := range delta {
++		total += n
++		if n == 0 || (targets[port] > 3200 && n*8 < 1500*us) {
++			return false
++		}
++	}
++	return total*8 < 8900*us
++}
++
++func (w *liftWindow) shareWindow(delta map[*net.TCPConn]uint64, us uint64) (int, int) {
++	if w.shared != nil && len(w.shared) == 0 {
++		return 0, 0
++	}
++	amounts := make(map[int]uint64, 8)
++	for c, n := range delta {
++		amounts[c.RemoteAddr().(*net.TCPAddr).Port] = n
++	}
++	if len(amounts) != 8 {
++		log.Fatal("expected eight distinct VM peers")
++	}
++	writes := 0
++	if w.shared == nil {
++		w.shared = shareTargets(amounts, us)
++		if w.shared == nil {
++			return 0, 0
++		}
++		w.steps = 1
++		writes = 8
++	} else if shareRecovered(w.shared, amounts, us) {
++		// An empty, non-nil map prevents another redistribution in this group.
++		clear(w.shared)
++		writes = 8
++	} else if shareGrow(w.shared, amounts, us, w.steps) {
++		w.steps++
++		writes = 8
++	}
++	var targets strings.Builder
++	peak := 0
++	for c := range delta {
++		port := c.RemoteAddr().(*net.TCPAddr).Port
++		kib := w.shared[port]
++		if kib != 0 {
++			kib = 3200 + (kib-3200)*w.steps
++		}
++		peak = max(peak, kib)
++		if writes == 0 {
++			continue
++		}
++		if kib == 0 {
++			kib = 3200
++		}
++		if err := setWindowSize(c, flightBuffer(kib)<<10, kib); err != nil {
++			log.Fatal(err)
++		}
++		fmt.Fprintf(&targets, " %d:%d", port, kib)
++	}
++	if writes != 0 {
++		fmt.Printf("ACTIVE_OFFSET %d%s\n", w.checks, targets.String())
++	}
++	return peak, writes
++}
++
+@@ -990,0 +1107,3 @@
++	if *active8 == 7 && w.initial == 896 && w.current == 3200 && !changed {
++		size, writes = w.shareWindow(delta, us)
++	}
+@@ -1006,0 +1126,2 @@
++	shared  map[int]int
++	steps   int
+@@ -1583 +1704 @@
+-	if (*active8 >= 5 && !*family8) || (*family8 && !familyGapOK(*active8, *startGap)) {
++	if ((*active8 == 5 || *active8 == 6) && !*family8) || (*family8 && !familyGapOK(*active8, *startGap)) {
+@@ -1587 +1708 @@
+-		if (*active8 < 0 || *active8 > 6) || *coast8 != 1 {
++		if (*active8 < 0 || *active8 > 7) || *coast8 != 1 {
+--- a/main_test.go
++++ b/main_test.go
+@@ -12,0 +13,67 @@
++
++func TestShareWindow(t *testing.T) {
++	const us = 250000
++	const unit = us / 8
++	for slow := 1; slow < 8; slow++ {
++		for fast := 1; fast <= 8-slow; fast++ {
++			counts := map[int]uint64{}
++			for i := 0; i < 8; i++ {
++				switch {
++				case i < slow:
++					counts[i] = 400 * unit
++				case i < slow+fast:
++					counts[i] = 1500 * unit
++				default:
++					counts[i] = 900 * unit
++				}
++			}
++			targets := shareTargets(counts, us)
++			if 400*slow+1500*fast+900*(8-slow-fast) >= 8500 {
++				if targets != nil {
++					t.Fatal("redistribution without a dip")
++				}
++				continue
++			}
++			sum := 0
++			for i, kib := range targets {
++				if kib < 3136 || kib > 3264 || (i < slow) != (kib < 3200) ||
++					(i >= slow && i < slow+fast) != (kib > 3200) {
++					t.Fatalf("unexpected split: %v", targets)
++				}
++				sum += kib
++			}
++			if sum != 8*3200 || shareRecovered(targets, counts, us) {
++				t.Fatal("budget or recovery")
++			}
++			counts[0] = 900 * unit
++			if !shareRecovered(targets, counts, us) {
++				t.Fatal("missed recovery")
++			}
++		}
++	}
++	v := map[int]uint64{0: 400 * unit, 1: 400 * unit, 2: 400 * unit, 3: 400 * unit,
++		4: 1500 * unit, 5: 1500 * unit, 6: 1500 * unit, 7: 1500 * unit}
++	if tr := shareTargets(v, us); tr[0] != 3136 || tr[7] != 3264 {
++		t.Fatal(tr)
++	}
++	tg := shareTargets(v, us)
++	if !shareGrow(tg, v, us, 5) || shareGrow(tg, v, us, 6) {
++		t.Fatal("step count")
++	}
++	v[7]--
++	if shareGrow(tg, v, us, 1) {
++		t.Fatal("receiver slowed")
++	}
++	v[7] = 2800 * unit
++	if shareGrow(tg, v, us, 1) {
++		t.Fatal("growth threshold")
++	}
++	v[7] = 2400 * unit // exactly 8.5 Gb/s
++	if shareTargets(v, us) != nil {
++		t.Fatal("threshold")
++	}
++	v[0] = 0
++	if shareTargets(v, us) != nil || shareTargets(v, 0) != nil {
++		t.Fatal("idle or invalid sample")
++	}
++}

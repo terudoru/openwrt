@@ -1,0 +1,50 @@
+--- a/main.go
++++ b/main.go
+@@ -551,0 +552,1 @@
++var settleKiB = flag.Int("lab-settle-kib", 0, "end of the duplex opening ramp, before adaptive growth")
+@@ -635,1 +636,4 @@
+-		next = creditWindow(*creditRatio, us, total)
++		next = creditWindow(*creditRatio, us, total)
++		if *settleKiB != 0 {
++			next = min(next, *settleKiB)
++		}
+@@ -672,0 +677,6 @@
++	// Below the reference window, allow even a balanced group to grow.
++	// Keep the existing faster response when a stream is lagging.
++	if duplex && w.current < 2432 && !eligible && total*8 < 9250*us {
++		w.pending = false
++		return min(w.current+32, 2432, limit)
++	}
+@@ -1010,0 +1021,6 @@
++	if *settleKiB != 0 {
++		if *openingMS != 2 || !*softStep || !*earlyStep || (*settleKiB != 2432 && *settleKiB != 2336 && *settleKiB != 2240) {
++			log.Fatal("invalid duplex opening target")
++		}
++		fmt.Printf("SETTLE %d\n", *settleKiB)
++	}
+--- a/main_test.go
++++ b/main_test.go
+@@ -13,0 +14,23 @@
++func TestSettleWindow(t *testing.T) {
++	prev := *earlyStep
++	*earlyStep = true
++	defer func() { *earlyStep = prev }()
++	const us = 250000
++	for _, tc := range []struct {
++		initial, current, rate, low, high, want int
++	}{
++		{896, 2240, 9200, 1150, 1150, 2272},
++		{896, 2336, 9250, 1100, 1200, 2336},
++		{896, 2400, 9249, 1100, 1200, 2432},
++		{896, 2432, 9200, 1150, 1150, 2432},
++		{896, 2336, 8000, 700, 1200, 2464},
++		{1536, 2432, 8000, 700, 1200, 2432},
++	} {
++		w := liftWindow{initial: tc.initial, current: tc.current}
++		bytes := func(mbps int) uint64 { return uint64(mbps) * us / 8 }
++		if got := w.next(3200, us, bytes(tc.rate), bytes(tc.low), bytes(tc.high)); got != tc.want {
++			t.Fatalf("window %+v: got %d", tc, got)
++		}
++	}
++}
++

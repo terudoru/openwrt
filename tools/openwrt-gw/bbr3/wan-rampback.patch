@@ -1,0 +1,50 @@
+--- a/net/ipv4/tcp_bbr.c
++++ b/net/ipv4/tcp_bbr.c
+@@ -570 +570 @@
+-module_param_named(lab_buffer20_guard, lab_buffer20_guard, bool, 0600);
++module_param_named(lab_rampback_guard, lab_buffer20_guard, bool, 0600);
+@@ -574,0 +575,4 @@
++static DEFINE_PER_CPU(unsigned long, lab_full_checks);
++static DEFINE_PER_CPU(unsigned long, lab_ramp_checks);
++static DEFINE_PER_CPU(unsigned long, lab_ramp_eligible);
++
+@@ -577,0 +582 @@
++	unsigned long full = 0, ramp = 0, ramp_eligible = 0;
+@@ -583,0 +589,3 @@
++		full += READ_ONCE(per_cpu(lab_full_checks, cpu));
++		ramp += READ_ONCE(per_cpu(lab_ramp_checks, cpu));
++		ramp_eligible += READ_ONCE(per_cpu(lab_ramp_eligible, cpu));
+@@ -585 +593,2 @@
+-	return scnprintf(buf, PAGE_SIZE, "%lu %lu %lu\n", checks, eligible, applied);
++	return scnprintf(buf, PAGE_SIZE, "%lu %lu %lu %lu %lu %lu\n",
++			 checks, eligible, applied, full, ramp, ramp_eligible);
+@@ -589 +598 @@
+-module_param_cb(lab_buffer20_stats, &lab_buffer20_ops, NULL, 0400);
++module_param_cb(lab_rampback_stats, &lab_buffer20_ops, NULL, 0400);
+@@ -594 +603,2 @@
+-	u32 hi, reserve, candidate;
++	u32 hi, reserve, candidate, weight, fraction;
++	u64 acked;
+@@ -599,0 +610,14 @@
++	/* Release the extra headroom separately on each WAN connection.
++	 * Repeated transmissions do not advance the cumulative ACK.
++	 * Weight is 32768 up to 32 MiB, then decreases by one per KiB.
++	 */
++	acked = tcp_sk(sk)->bytes_acked;
++	if (acked >= (64ULL << 20))
++		return cwnd;
++	if (acked < (32ULL << 20)) {
++		this_cpu_inc(lab_full_checks);
++		weight = 32768;
++	} else {
++		this_cpu_inc(lab_ramp_checks);
++		weight = 65536 - (acked >> 10);
++	}
+@@ -603 +627,3 @@
+-	reserve = ((u64)hi * (BBR_UNIT * 20 / 100)) >> BBR_SCALE;
++	fraction = bbr_param(sk, inflight_headroom);
++	fraction = (fraction << 15) + (BBR_UNIT * 20 / 100 - fraction) * weight;
++	reserve = ((u64)hi * fraction) >> (BBR_SCALE + 15);
+@@ -607,0 +634,2 @@
++	if (acked >= (32ULL << 20))
++		this_cpu_inc(lab_ramp_eligible);
